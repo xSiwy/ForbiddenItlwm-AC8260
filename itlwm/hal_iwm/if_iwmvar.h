@@ -522,6 +522,7 @@ struct iwm_awdl_state {
     bool txq_active;
     bool te_active;
     uint8_t channel;
+    uint8_t consec_errors;
     uint16_t mac_id;
     uint16_t mac_color;
     uint16_t phy_id;

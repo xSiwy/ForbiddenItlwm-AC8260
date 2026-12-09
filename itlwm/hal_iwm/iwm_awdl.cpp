@@ -213,10 +213,15 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
 
     const uint8_t qid = iwmAwdlTxQueueId(sc);
     if (!a.txq_active) {
+        if (!iwm_nic_lock(sc)) {
+            XYLog("%s: AWDL nic lock failed before txq %u\n", DEVNAME(sc), qid);
+            return EIO;
+        }
         if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT))
             err = iwm_enable_txq(sc, IWM_AWDL_STA_ID, qid, IWM_TX_FIFO_MCAST, 0, IWM_MAX_TID_COUNT, 0);
         else
             err = iwm_enable_ac_txq(sc, qid, IWM_TX_FIFO_MCAST);
+        iwm_nic_unlock(sc);
         if (err) {
             XYLog("%s: AWDL enable txq %u failed (%d)\n", DEVNAME(sc), qid, err);
             return err;
@@ -284,6 +289,15 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     if (!(sc->sc_flags & (IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
         iwm_awdl_stop_listen_te(sc);
 
+        if (a.txq_active && isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) {
+            struct iwm_scd_txq_cfg_cmd qcmd;
+            memset(&qcmd, 0, sizeof(qcmd));
+            qcmd.scd_queue = iwmAwdlTxQueueId(sc);
+            qcmd.enable = IWM_SCD_CFG_DISABLE_QUEUE;
+            qcmd.sta_id = IWM_AWDL_STA_ID;
+            qcmd.tid = IWM_MAX_TID_COUNT;
+            (void)iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, IWM_CMD_ASYNC, sizeof(qcmd), &qcmd);
+        }
         if (a.sta_active) {
             struct iwm_rm_sta_cmd rcmd;
             memset(&rcmd, 0, sizeof(rcmd));
@@ -637,16 +651,34 @@ iwm_awdl_tick(struct iwm_softc *sc)
     const bool wantAwdl = false;
 #endif
 
+    static constexpr uint8_t kIwmAwdlMaxConsecErrors = 5;
     const int generation = sc->sc_generation;
     if (!busy && wantAwdl && !a.te_active) {
-        if (!a.mac_active || !a.binding_active || !a.sta_active || !a.txq_active)
-            (void)iwm_awdl_setup_context(sc, a.channel);
+        bool stepFailed = false;
+        if (!a.mac_active || !a.binding_active || !a.sta_active || !a.txq_active) {
+            if (iwm_awdl_setup_context(sc, a.channel) != 0)
+                stepFailed = true;
+        }
         if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             return;
-        if (a.mac_active && a.binding_active)
-            (void)iwm_awdl_start_listen_te(sc, win.listenDurationTU);
+        if (!stepFailed && a.mac_active && a.binding_active) {
+            if (iwm_awdl_start_listen_te(sc, win.listenDurationTU) != 0)
+                stepFailed = true;
+        }
         if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             return;
+        if (stepFailed) {
+            if (++a.consec_errors >= kIwmAwdlMaxConsecErrors) {
+                XYLog("%s: AWDL coex disabled after %u consecutive firmware errors\n",
+                      DEVNAME(sc), static_cast<unsigned>(a.consec_errors));
+                a.enabled = false;
+                iwm_awdl_teardown_context(sc);
+                iwm_awdl_publish_diag(sc);
+                return;
+            }
+        } else {
+            a.consec_errors = 0;
+        }
     }
 
     if (((a.te_starts + a.te_errors) & 0x0fU) == 0)
@@ -669,6 +701,7 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     sc->sc_awdl.txq_active = false;
     sc->sc_awdl.te_active = false;
     sc->sc_awdl.te_uid = 0;
+    sc->sc_awdl.consec_errors = 0;
 
     if (sc->sc_awdl_to)
         timeout_add_msec(&sc->sc_awdl_to, 250);

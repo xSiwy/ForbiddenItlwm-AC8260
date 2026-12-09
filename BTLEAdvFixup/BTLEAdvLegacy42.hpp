@@ -40,6 +40,14 @@ static const uint8_t kLegacy42MarkerCmd[3] = {
     0x00,
 };
 
+// Same fixed workaround address IntelBTPatcher sends before legacy scan (BTLEAdvHci.hpp):
+// never use it as an advertising address, or the Mac becomes permanently trackable.
+static const uint8_t kLegacy42FixedPatcherAddr[6] = {0x94, 0x50, 0x64, 0xd0, 0x78, 0x6b};
+
+inline bool isLegacy42FixedPatcherAddr(const uint8_t *addr) {
+    return addr && memcmp(addr, kLegacy42FixedPatcherAddr, 6) == 0;
+}
+
 inline bool isExtAdvOpcode(uint16_t op) {
     return op >= kOpExtSetRandomAddr && op <= kOpExtClearAdvSets;
 }
@@ -120,7 +128,6 @@ inline uint16_t clampLegacyInterval(uint32_t raw24) {
 }
 
 struct Legacy42Set {
-    bool allocated;
     bool enabled;
     bool hasParams;
     bool hasRandomAddr;
@@ -338,8 +345,10 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
         return out;
     }
     if (op == kOpLegacyRandomAddr && len >= 9 && plen == 6) {
-        memcpy(s.generalRandomAddr, hci + 3, 6);
-        s.hasGeneralRandomAddr = true;
+        if (!isLegacy42FixedPatcherAddr(hci + 3)) {
+            memcpy(s.generalRandomAddr, hci + 3, 6);
+            s.hasGeneralRandomAddr = true;
+        }
         return out;
     }
     if (!isExtAdvOpcode(op))
@@ -380,11 +389,12 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
         }
         {
             const uint8_t h = p[0];
-            s.sets[h].allocated = true;
-            memcpy(s.sets[h].randomAddr, p + 1, 6);
-            s.sets[h].hasRandomAddr = true;
-            if (s.legacyAdvertising && s.activeHandle == int8_t(h))
-                syncActiveLegacyAdvertiser(s, out, true);
+            if (!isLegacy42FixedPatcherAddr(p + 1)) {
+                memcpy(s.sets[h].randomAddr, p + 1, 6);
+                s.sets[h].hasRandomAddr = true;
+                if (s.legacyAdvertising && s.activeHandle == int8_t(h))
+                    syncActiveLegacyAdvertiser(s, out, true);
+            }
         }
         return out;
 
@@ -398,7 +408,6 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
         {
             const uint8_t h = p[0];
             Legacy42Set &set = s.sets[h];
-            set.allocated = true;
             set.hasParams = true;
             set.properties = uint16_t(p[1] | (p[2] << 8));
             const uint32_t rawMin = uint32_t(p[3]) | (uint32_t(p[4]) << 8) | (uint32_t(p[5]) << 16);
@@ -431,17 +440,17 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
                 return out;
             }
             Legacy42Set &set = s.sets[h];
-            set.allocated = true;
             // Operations 0x03 (Complete) and 0x01 (First fragment) replace stored legacy data.
             if (operation == 0x03 || operation == 0x01) {
                 if (dataLen > 31)
                     ++s.truncatedCount;
                 set.advDataLen = fitLegacyAdData(p + 4, dataLen, set.advData);
                 set.hasAdvData = true;
-                if (s.legacyAdvertising && s.activeHandle == int8_t(h)) {
-                    emitLegacyAdvData(out, set);
-                } else if (set.enabled) {
+                if (set.enabled) {
+                    const bool wasActive = s.legacyAdvertising && s.activeHandle == int8_t(h);
                     syncActiveLegacyAdvertiser(s, out, false);
+                    if (wasActive && s.legacyAdvertising && s.activeHandle == int8_t(h))
+                        emitLegacyAdvData(out, set);
                 }
             }
         }
@@ -461,7 +470,6 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
                 return out;
             }
             Legacy42Set &set = s.sets[h];
-            set.allocated = true;
             if (operation == 0x03 || operation == 0x01) {
                 if (dataLen > 31)
                     ++s.truncatedCount;
@@ -494,16 +502,18 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
                 syncActiveLegacyAdvertiser(s, out, false);
                 return out;
             }
+            bool touchedActive = false;
             for (uint8_t i = 0; i < numSets; ++i) {
                 const uint8_t h = p[2 + 4 * i];
                 if (h >= Legacy42State::kMaxSets)
                     continue;
-                s.sets[h].allocated = true;
                 s.sets[h].enabled = enable;
                 if (enable)
                     s.sets[h].enableOrder = ++s.orderCounter;
+                if (int8_t(h) == s.activeHandle)
+                    touchedActive = true;
             }
-            syncActiveLegacyAdvertiser(s, out, enable);
+            syncActiveLegacyAdvertiser(s, out, enable && touchedActive);
         }
         return out;
 

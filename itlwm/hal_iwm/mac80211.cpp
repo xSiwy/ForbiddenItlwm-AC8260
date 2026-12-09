@@ -1366,7 +1366,7 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
             const bool acked = (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_SUCCESS ||
                                (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_DIRECT_DONE;
             if (sc->sc_awdl.enabled &&
-                (qid == IWM_DQA_P2P_DEVICE_QUEUE || qid == IWM_DQA_AUX_QUEUE) &&
+                (qid == IWM_DQA_P2P_DEVICE_QUEUE || qid == IWM_AUX_QUEUE) &&
                 txd->in == NULL) {
                 iwm_awdl_tx_complete(sc, acked);
                 iwm_reset_sched(sc, ring->qid, ring->tail, IWM_AWDL_STA_ID);
@@ -1571,7 +1571,9 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
 
     ssn = iwm_get_scd_ssn(tx_resp);
     iwm_rx_tx_cmd_single(sc, tx_resp, qid, IWM_AGG_SSN_TO_TXQ_IDX(ssn));
-    if (qid >= IWM_FIRST_AGG_TX_QUEUE) {
+    if (qid >= IWM_FIRST_AGG_TX_QUEUE &&
+        !(sc->sc_awdl.enabled && qid == IWM_AUX_QUEUE &&
+          !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT))) {
         int status;
         
         status = le16toh(iwl_mvm_get_agg_status(sc, tx_resp)->status) & IWM_TX_STATUS_MSK;

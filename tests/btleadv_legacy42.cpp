@@ -96,19 +96,47 @@ int main() {
         assert(s.legacyAdvertising && s.activeHandle == 1 && s.advertisedCount == 1);
     }
 
-    // 4. Priority selection: enable a generic non-Apple set on handle 2 -> AirDrop handle 1 MUST stay active!
+    // 4. Priority selection: enable a generic non-Apple set on handle 2 -> AirDrop handle 1 MUST stay active
+    //    WITHOUT interrupting radio (0 legacy commands emitted, advertisedCount unchanged)!
     {
         uint8_t setData2[3 + 4 + 6] = {0x37, 0x20, 10, 2, 0x03, 0x01, 6, 0x05, 0x09, 'T', 'e', 's', 't'};
         assert(processLegacy42Command(s, setData2, sizeof(setData2)).intercepted);
+        const uint32_t prevAdvCount = s.advertisedCount;
         const uint8_t en2[3 + 6] = {0x39, 0x20, 6, 0x01, 0x01, 2, 0x00, 0x00, 0x00};
         Legacy42Batch b2 = processLegacy42Command(s, en2, sizeof(en2));
         assert(b2.intercepted && s.activeHandle == 1);
-        // Handle 1 remained best; reprogramming keeps handle 1's AirDrop data.
-        bool sawEnable = false;
-        for (uint8_t i = 0; i < b2.cmdCount; ++i)
-            if (cmdOp(b2.cmds[i]) == kOpLegacyAdvEnable && b2.cmds[i].bytes[3] == 1)
-                sawEnable = true;
-        assert(sawEnable);
+        assert(b2.cmdCount == 0 && s.advertisedCount == prevAdvCount);
+    }
+
+    // 4b. Priority drop on active handle data update: if handle 1 drops to generic while handle 2 has Apple
+    //     Continuity, translator switches hardware advertiser to handle 2 cleanly.
+    {
+        uint8_t cont2[3 + 4 + 8] = {0x37, 0x20, 12, 2, 0x03, 0x01, 8, 7, 0xff, 0x4c, 0x00, 0x10, 0x02, 0x01, 0x00};
+        Legacy42Batch bc2 = processLegacy42Command(s, cont2, sizeof(cont2));
+        assert(bc2.intercepted && s.activeHandle == 1 && bc2.cmdCount == 0); // AirDrop (3) still beats Continuity (2)
+
+        uint8_t demote1[3 + 4 + 5] = {0x37, 0x20, 9, 1, 0x03, 0x01, 5, 0x04, 0x09, 'L', 'o', 'w'};
+        Legacy42Batch bd1 = processLegacy42Command(s, demote1, sizeof(demote1));
+        assert(bd1.intercepted && s.legacyAdvertising && s.activeHandle == 2);
+        assert(bd1.cmdCount >= 3 && cmdOp(bd1.cmds[0]) == kOpLegacyAdvEnable && bd1.cmds[0].bytes[3] == 0x00);
+
+        // Restore handle 1 back to AirDrop (score 3) so step 5 tests handle 1 -> handle 2 fallback on disable.
+        uint8_t restore1[3 + 4 + 9] = {0x37, 0x20, 13, 1, 0x03, 0x01, 9, 8, 0xff, 0x4c, 0x00, 0x05, 0x12, 0, 0, 0};
+        Legacy42Batch br1 = processLegacy42Command(s, restore1, sizeof(restore1));
+        assert(br1.intercepted && s.activeHandle == 1);
+    }
+
+    // 4c. Fixed patcher address (94:50:64:d0:78:6b) MUST be rejected in both 0x2005 and 0x2035.
+    {
+        Legacy42State priv;
+        initLegacy42State(priv);
+        const uint8_t fixedLegacy[9] = {0x05, 0x20, 6, 0x94, 0x50, 0x64, 0xd0, 0x78, 0x6b};
+        assert(!processLegacy42Command(priv, fixedLegacy, sizeof(fixedLegacy)).intercepted);
+        assert(!priv.hasGeneralRandomAddr);
+
+        const uint8_t fixedExt[10] = {0x35, 0x20, 7, 1, 0x94, 0x50, 0x64, 0xd0, 0x78, 0x6b};
+        Legacy42Batch bf = processLegacy42Command(priv, fixedExt, sizeof(fixedExt));
+        assert(bf.intercepted && bf.replyStatus == 0x00 && !priv.sets[1].hasRandomAddr);
     }
 
     // 5. Disabling handle 1 automatically falls back to handle 2; disabling all (numSets=0) emits 0x200A(0).

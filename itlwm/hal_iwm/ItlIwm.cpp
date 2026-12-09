@@ -14,6 +14,21 @@
 
 #include "ItlIwm.hpp"
 
+static_assert(ItlIwmAC8260::kFlagRfkill == IWM_FLAG_RFKILL, "kFlagRfkill mismatch");
+static_assert(ItlIwmAC8260::kFlagScanning == IWM_FLAG_SCANNING, "kFlagScanning mismatch");
+static_assert(ItlIwmAC8260::kFlagMacActive == IWM_FLAG_MAC_ACTIVE, "kFlagMacActive mismatch");
+static_assert(ItlIwmAC8260::kFlagBindingActive == IWM_FLAG_BINDING_ACTIVE, "kFlagBindingActive mismatch");
+static_assert(ItlIwmAC8260::kFlagStaActive == IWM_FLAG_STA_ACTIVE, "kFlagStaActive mismatch");
+static_assert(ItlIwmAC8260::kFlagTeActive == IWM_FLAG_TE_ACTIVE, "kFlagTeActive mismatch");
+static_assert(ItlIwmAC8260::kFlagHwErr == IWM_FLAG_HW_ERR, "kFlagHwErr mismatch");
+static_assert(ItlIwmAC8260::kFlagShutdown == IWM_FLAG_SHUTDOWN, "kFlagShutdown mismatch");
+static_assert(ItlIwmAC8260::kFlagBgscan == IWM_FLAG_BGSCAN, "kFlagBgscan mismatch");
+static_assert(ItlIwmAC8260::kStateInit == IEEE80211_S_INIT, "kStateInit mismatch");
+static_assert(ItlIwmAC8260::kStateScan == IEEE80211_S_SCAN, "kStateScan mismatch");
+static_assert(ItlIwmAC8260::kStateAuth == IEEE80211_S_AUTH, "kStateAuth mismatch");
+static_assert(ItlIwmAC8260::kStateAssoc == IEEE80211_S_ASSOC, "kStateAssoc mismatch");
+static_assert(ItlIwmAC8260::kStateRun == IEEE80211_S_RUN, "kStateRun mismatch");
+
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwm, ItlHalService)
 

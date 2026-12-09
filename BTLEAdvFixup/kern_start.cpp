@@ -56,6 +56,7 @@ static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
 static bool patchLegacy42 {};
 static BTLEAdv::Legacy42State legacy42State {};
 static BTLEAdv::Legacy42MarkerQueue legacy42Queue {};
+static IOLock *legacy42SendLock {};
 static uint64_t legacy42MarkerSinceNs {};
 static uint32_t legacy42Translated {}, legacy42Advertised {}, legacy42Rewritten {},
                 legacy42SendFailures {}, legacy42Expired {};
@@ -380,6 +381,63 @@ static void irkMarkerDone(void *owner, void *, IOReturn status, uint32_t bytesTr
         original.action(original.owner, original.parameter, status, reported);
 }
 
+struct PreparedMarker {
+    IOBufferMemoryDescriptor *buffer;
+    IrkMarkerCompletion *ctx;
+};
+
+static bool prepareMarker(const uint8_t *bytes, size_t size, IOUSBHostCompletion *completion, PreparedMarker &out) {
+    out = {};
+    out.buffer = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionOut);
+    const bool prepared = out.buffer && out.buffer->prepare(kIODirectionOut) == kIOReturnSuccess;
+    out.ctx = (prepared && completion) ?
+        static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+    if (!prepared || (completion && !out.ctx)) {
+        if (prepared)
+            out.buffer->complete(kIODirectionOut);
+        if (out.buffer)
+            out.buffer->release();
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+static void releasePreparedMarker(PreparedMarker &m) {
+    if (m.buffer) {
+        m.buffer->complete(kIODirectionOut);
+        m.buffer->release();
+    }
+    if (m.ctx)
+        IOFree(m.ctx, sizeof(*m.ctx));
+    m = {};
+}
+
+static IOReturn submitPreparedMarker(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
+                                     size_t markerSize, unsigned int &length, IOUSBHostCompletion *completion,
+                                     uint32_t timeout, size_t hciLength, PreparedMarker &m) {
+    StandardUSB::DeviceRequest markerRequest = request;
+    markerRequest.wLength = uint16_t(markerSize);
+    unsigned int markerLength = uint32_t(markerSize);
+    IOUSBHostCompletion *markerCompletion = nullptr;
+    if (completion) {
+        m.ctx->original = *completion;
+        m.ctx->buffer = m.buffer;
+        m.ctx->originalLength = uint32_t(hciLength);
+        m.ctx->wrapped = {m.ctx, irkMarkerDone, nullptr};
+        markerCompletion = &m.ctx->wrapped;
+    }
+    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+        that, provider, markerRequest, nullptr, m.buffer, markerLength, markerCompletion, timeout);
+    if (!completion || result != kIOReturnSuccess)
+        releasePreparedMarker(m);
+    else
+        m = {};
+    if (result == kIOReturnSuccess && !completion)
+        length = uint32_t(hciLength);
+    return result;
+}
+
 static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                    IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
                                    uint32_t timeout, const uint8_t *hci, size_t hciLength) {
@@ -387,16 +445,8 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     // The marker goes out in its own buffer: IOBluetoothHostControllerUSBTransport passes a read-only
     // IOMemoryDescriptor, so writing the marker into bluetoothd's descriptor returns 0 bytes. Everything that can
     // fail is set up before the standard command goes out, so a failure here sends the controller nothing.
-    auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker),
-                                                          kIODirectionOut);
-    const bool prepared = markerBuf && markerBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
-    IrkMarkerCompletion *ctx = (prepared && completion) ?
-        static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
-    if (!prepared || (completion && !ctx)) {
-        if (prepared)
-            markerBuf->complete(kIODirectionOut);
-        if (markerBuf)
-            markerBuf->release();
+    PreparedMarker marker {};
+    if (!prepareMarker(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker), completion, marker)) {
         noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
         return kIOReturnNoMemory;
     }
@@ -410,10 +460,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
         IOSimpleLockUnlock(lengthLock);
     }
     if (slot.index < 0) {
-        markerBuf->complete(kIODirectionOut);
-        markerBuf->release();
-        if (ctx)
-            IOFree(ctx, sizeof(*ctx));
+        releasePreparedMarker(marker);
         noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
         return kIOReturnNoResources;
     }
@@ -451,29 +498,9 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
         BTLEAdv::settleIrkMarker(irkQueue, slot, settle);
         IOSimpleLockUnlock(lengthLock);
     }
-    StandardUSB::DeviceRequest markerRequest = request;
-    markerRequest.wLength = sizeof(BTLEAdv::kIrkMarker);
-    unsigned int markerLength = sizeof(BTLEAdv::kIrkMarker);
-    IOUSBHostCompletion *markerCompletion = nullptr;
-    if (completion) {
-        ctx->original = *completion;
-        ctx->buffer = markerBuf;
-        ctx->originalLength = uint32_t(hciLength);
-        ctx->wrapped = {ctx, irkMarkerDone, nullptr};
-        markerCompletion = &ctx->wrapped;
-    }
     noteHook("BTLEAdvIrkMarkers", bumpCounter(irkMarkers));
-    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, markerRequest, nullptr,
-                                                                                    markerBuf, markerLength,
-                                                                                    markerCompletion, timeout);
-    if (!completion) {
-        markerBuf->complete(kIODirectionOut);
-        markerBuf->release();
-    } else if (result != kIOReturnSuccess) {
-        markerBuf->complete(kIODirectionOut);
-        markerBuf->release();
-        IOFree(ctx, sizeof(*ctx));
-    }
+    const IOReturn result = submitPreparedMarker(that, provider, request, sizeof(BTLEAdv::kIrkMarker), length,
+                                                 completion, timeout, hciLength, marker);
     if (result != kIOReturnSuccess) {
         IOSimpleLockLock(lengthLock);
         BTLEAdv::dropIrkMarker(irkQueue, slot);
@@ -481,27 +508,27 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             irkMarkerSinceNs = 0;
         IOSimpleLockUnlock(lengthLock);
     }
-    if (result == kIOReturnSuccess && !completion)
-        length = uint32_t(hciLength);
     return result;
 }
 
 static IOReturn sendLegacy42Translation(void *that, IOService *provider, StandardUSB::DeviceRequest &request,
                                         unsigned int &length, IOUSBHostCompletion *completion, uint32_t timeout,
                                         size_t hciLength, const BTLEAdv::Legacy42Batch &batch) {
-    auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kLegacy42MarkerCmd,
-                                                          sizeof(BTLEAdv::kLegacy42MarkerCmd), kIODirectionOut);
-    const bool prepared = markerBuf && markerBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
-    IrkMarkerCompletion *ctx = (prepared && completion) ?
-        static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
-    if (!prepared || (completion && !ctx)) {
-        if (prepared)
-            markerBuf->complete(kIODirectionOut);
-        if (markerBuf)
-            markerBuf->release();
+    PreparedMarker marker {};
+    if (!prepareMarker(BTLEAdv::kLegacy42MarkerCmd, sizeof(BTLEAdv::kLegacy42MarkerCmd), completion, marker)) {
         noteHook("BTLEAdvLegacy42SendFailures", bumpCounter(legacy42SendFailures));
         return kIOReturnNoMemory;
     }
+
+    // Serialize legacy sequences and 0x1009 marker queue order across concurrent deviceRequest threads.
+    if (legacy42SendLock)
+        IOLockLock(legacy42SendLock);
+
+    for (uint8_t i = 0; i < batch.cmdCount; ++i) {
+        if (sendExtra(that, provider, request, batch.cmds[i].bytes, batch.cmds[i].length, timeout) != kIOReturnSuccess)
+            noteHook("BTLEAdvLegacy42SendFailures", bumpCounter(legacy42SendFailures));
+    }
+    noteHook("BTLEAdvLegacy42Translated", bumpCounter(legacy42Translated));
 
     BTLEAdv::Legacy42MarkerSlot slot {-1, 0};
     if (lengthLock) {
@@ -512,41 +539,15 @@ static IOReturn sendLegacy42Translation(void *that, IOService *provider, Standar
         IOSimpleLockUnlock(lengthLock);
     }
     if (slot.index < 0) {
-        markerBuf->complete(kIODirectionOut);
-        markerBuf->release();
-        if (ctx)
-            IOFree(ctx, sizeof(*ctx));
+        if (legacy42SendLock)
+            IOLockUnlock(legacy42SendLock);
+        releasePreparedMarker(marker);
         noteHook("BTLEAdvLegacy42SendFailures", bumpCounter(legacy42SendFailures));
         return kIOReturnNoResources;
     }
 
-    for (uint8_t i = 0; i < batch.cmdCount; ++i) {
-        if (sendExtra(that, provider, request, batch.cmds[i].bytes, batch.cmds[i].length, timeout) != kIOReturnSuccess)
-            noteHook("BTLEAdvLegacy42SendFailures", bumpCounter(legacy42SendFailures));
-    }
-    noteHook("BTLEAdvLegacy42Translated", bumpCounter(legacy42Translated));
-
-    StandardUSB::DeviceRequest markerRequest = request;
-    markerRequest.wLength = sizeof(BTLEAdv::kLegacy42MarkerCmd);
-    unsigned int markerLength = sizeof(BTLEAdv::kLegacy42MarkerCmd);
-    IOUSBHostCompletion *markerCompletion = nullptr;
-    if (completion) {
-        ctx->original = *completion;
-        ctx->buffer = markerBuf;
-        ctx->originalLength = uint32_t(hciLength);
-        ctx->wrapped = {ctx, irkMarkerDone, nullptr};
-        markerCompletion = &ctx->wrapped;
-    }
-    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
-        that, provider, markerRequest, nullptr, markerBuf, markerLength, markerCompletion, timeout);
-    if (!completion) {
-        markerBuf->complete(kIODirectionOut);
-        markerBuf->release();
-    } else if (result != kIOReturnSuccess) {
-        markerBuf->complete(kIODirectionOut);
-        markerBuf->release();
-        IOFree(ctx, sizeof(*ctx));
-    }
+    const IOReturn result = submitPreparedMarker(that, provider, request, sizeof(BTLEAdv::kLegacy42MarkerCmd), length,
+                                                 completion, timeout, hciLength, marker);
     if (result != kIOReturnSuccess) {
         IOSimpleLockLock(lengthLock);
         BTLEAdv::dropLegacy42Marker(legacy42Queue, slot);
@@ -554,8 +555,8 @@ static IOReturn sendLegacy42Translation(void *that, IOService *provider, Standar
             legacy42MarkerSinceNs = 0;
         IOSimpleLockUnlock(lengthLock);
     }
-    if (result == kIOReturnSuccess && !completion)
-        length = uint32_t(hciLength);
+    if (legacy42SendLock)
+        IOLockUnlock(legacy42SendLock);
     return result;
 }
 
@@ -1132,6 +1133,7 @@ PluginConfiguration ADDPR(config) {
                 noteHook("BTLEAdvVerifyHook", state);
             });
         hciLock = IOLockAlloc();
+        legacy42SendLock = IOLockAlloc();
         lengthLock = IOSimpleLockAlloc();
         if (!lengthLock)
             SYSLOG("btleadv", "no lock for the data length fix, it stays off");
