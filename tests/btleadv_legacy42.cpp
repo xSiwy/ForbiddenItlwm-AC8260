@@ -1,0 +1,191 @@
+// Host unit tests for BTLEAdvFixup/BTLEAdvLegacy42.hpp (-btlelegacy42 BT 5.0 Ext Adv -> BT 4.2 Legacy Adv translator).
+#include <BTLEAdvLegacy42.hpp>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+using namespace BTLEAdv;
+
+static uint16_t cmdOp(const Legacy42Cmd &c) {
+    return uint16_t(c.bytes[0] | (c.bytes[1] << 8));
+}
+
+int main() {
+    Legacy42State s;
+    initLegacy42State(s);
+
+    // 1. Read Maximum Advertising Data Length (0x203A) -> reports 31 bytes (8-byte Command Complete).
+    {
+        const uint8_t req[3] = {0x3a, 0x20, 0x00};
+        Legacy42Batch b = processLegacy42Command(s, req, sizeof(req));
+        assert(b.intercepted && b.originalOpcode == kOpExtReadMaxAdvDataLen);
+        assert(b.replyStatus == 0x00 && b.replyExtraLen == 2 && b.replyExtra[0] == 31 && b.replyExtra[1] == 0);
+        assert(b.cmdCount == 0);
+
+        Legacy42MarkerQueue q {};
+        assert(pushLegacy42Marker(q, b).index >= 0);
+        uint8_t ev[12] = {0x0e, 10, 0x01, 0x09, 0x10, 0x00, 1, 2, 3, 4, 5, 6};
+        bool matched = false;
+        const size_t n = rewriteLegacy42Marker(q, ev, sizeof(ev), sizeof(ev), &matched);
+        assert(matched && n == 8 && ev[1] == 6 && ev[3] == 0x3a && ev[4] == 0x20 &&
+               ev[5] == 0x00 && ev[6] == 31 && ev[7] == 0);
+    }
+
+    // 2. Read Number of Supported Advertising Sets (0x203B) -> reports 4 sets (7-byte Command Complete).
+    {
+        const uint8_t req[3] = {0x3b, 0x20, 0x00};
+        Legacy42Batch b = processLegacy42Command(s, req, sizeof(req));
+        assert(b.intercepted && b.replyExtraLen == 1 && b.replyExtra[0] == 4);
+        Legacy42MarkerQueue q {};
+        assert(pushLegacy42Marker(q, b).index >= 0);
+        uint8_t ev[12] = {0x0e, 10, 0x01, 0x09, 0x10, 0x00, 1, 2, 3, 4, 5, 6};
+        bool matched = false;
+        const size_t n = rewriteLegacy42Marker(q, ev, sizeof(ev), sizeof(ev), &matched);
+        assert(matched && n == 7 && ev[1] == 5 && ev[3] == 0x3b && ev[4] == 0x20 && ev[6] == 4);
+    }
+
+    // 3. Full Apple AirDrop (Continuity 0x05) Extended Advertising setup on handle 1 -> Legacy 4.2 sequence.
+    {
+        // 0x2036 Set Ext Adv Params (handle 1, non-connectable non-scannable legacy, int=0x0030..0x0040, ch=0x07, own=Random)
+        uint8_t params[3 + 25] = {0x36, 0x20, 25};
+        params[3] = 1;       // handle
+        params[4] = 0x10;    // properties: legacy non-conn non-scan -> 0x03 ADV_NONCONN_IND
+        params[5] = 0x00;
+        params[6] = 0x30;    // intMin = 0x000030
+        params[9] = 0x40;    // intMax = 0x000040
+        params[12] = 0x07;   // channel map
+        params[13] = 0x01;   // own addr type = Random
+        Legacy42Batch bp = processLegacy42Command(s, params, sizeof(params));
+        assert(bp.intercepted && bp.replyStatus == 0x00 && bp.replyExtraLen == 1 && bp.replyExtra[0] == 0x00);
+        assert(bp.cmdCount == 0); // not enabled yet
+
+        // Verify 0x2036 Command Complete is 7 bytes (includes Selected_TX_Power).
+        Legacy42MarkerQueue q {};
+        assert(pushLegacy42Marker(q, bp).index >= 0);
+        uint8_t ev[12] = {0x0e, 10, 0x01, 0x09, 0x10, 0x00, 0, 0, 0, 0, 0, 0};
+        bool matched = false;
+        assert(rewriteLegacy42Marker(q, ev, sizeof(ev), sizeof(ev), &matched) == 7);
+        assert(matched && ev[1] == 5 && ev[3] == 0x36 && ev[4] == 0x20 && ev[5] == 0x00 && ev[6] == 0x00);
+
+        // 0x2035 Set Adv Set Random Address for handle 1
+        const uint8_t randAddr[3 + 7] = {0x35, 0x20, 7, 1, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc1};
+        Legacy42Batch br = processLegacy42Command(s, randAddr, sizeof(randAddr));
+        assert(br.intercepted && br.replyStatus == 0x00 && br.cmdCount == 0);
+
+        // 0x2037 Set Ext Adv Data: 28-byte Apple AirDrop Continuity payload (<= 31 bytes)
+        uint8_t airdropAd[28] = {
+            0x02, 0x01, 0x1a,                         // Flags (3 bytes)
+            24, 0xff, 0x4c, 0x00, 0x05, 0x12,         // Apple Continuity AirDrop TLV (25 bytes)
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x00, 0x00
+        };
+        uint8_t setData[3 + 4 + 28] = {0x37, 0x20, 4 + 28, 1, 0x03, 0x01, 28};
+        memcpy(setData + 7, airdropAd, 28);
+        Legacy42Batch bd = processLegacy42Command(s, setData, sizeof(setData));
+        assert(bd.intercepted && bd.replyStatus == 0x00 && bd.cmdCount == 0);
+
+        // 0x2039 Enable handle 1 -> must emit: 0x2005 (random addr), 0x2006 (params), 0x2008 (adv data), 0x200A (enable=1)
+        const uint8_t en[3 + 6] = {0x39, 0x20, 6, 0x01, 0x01, 1, 0x00, 0x00, 0x00};
+        Legacy42Batch be = processLegacy42Command(s, en, sizeof(en));
+        assert(be.intercepted && be.replyStatus == 0x00 && be.cmdCount == 4);
+        assert(cmdOp(be.cmds[0]) == kOpLegacyRandomAddr && !memcmp(be.cmds[0].bytes + 3, randAddr + 4, 6));
+        assert(cmdOp(be.cmds[1]) == kOpLegacyAdvParams && be.cmds[1].bytes[7] == 0x03 && be.cmds[1].bytes[8] == 0x01);
+        assert(cmdOp(be.cmds[2]) == kOpLegacyAdvData && be.cmds[2].bytes[3] == 28 &&
+               !memcmp(be.cmds[2].bytes + 4, airdropAd, 28));
+        assert(cmdOp(be.cmds[3]) == kOpLegacyAdvEnable && be.cmds[3].bytes[3] == 0x01);
+        assert(s.legacyAdvertising && s.activeHandle == 1 && s.advertisedCount == 1);
+    }
+
+    // 4. Priority selection: enable a generic non-Apple set on handle 2 -> AirDrop handle 1 MUST stay active!
+    {
+        uint8_t setData2[3 + 4 + 6] = {0x37, 0x20, 10, 2, 0x03, 0x01, 6, 0x05, 0x09, 'T', 'e', 's', 't'};
+        assert(processLegacy42Command(s, setData2, sizeof(setData2)).intercepted);
+        const uint8_t en2[3 + 6] = {0x39, 0x20, 6, 0x01, 0x01, 2, 0x00, 0x00, 0x00};
+        Legacy42Batch b2 = processLegacy42Command(s, en2, sizeof(en2));
+        assert(b2.intercepted && s.activeHandle == 1);
+        // Handle 1 remained best; reprogramming keeps handle 1's AirDrop data.
+        bool sawEnable = false;
+        for (uint8_t i = 0; i < b2.cmdCount; ++i)
+            if (cmdOp(b2.cmds[i]) == kOpLegacyAdvEnable && b2.cmds[i].bytes[3] == 1)
+                sawEnable = true;
+        assert(sawEnable);
+    }
+
+    // 5. Disabling handle 1 automatically falls back to handle 2; disabling all (numSets=0) emits 0x200A(0).
+    {
+        const uint8_t dis1[3 + 6] = {0x39, 0x20, 6, 0x00, 0x01, 1, 0x00, 0x00, 0x00};
+        Legacy42Batch b = processLegacy42Command(s, dis1, sizeof(dis1));
+        assert(b.intercepted && s.legacyAdvertising && s.activeHandle == 2);
+        assert(cmdOp(b.cmds[0]) == kOpLegacyAdvEnable && b.cmds[0].bytes[3] == 0x00);
+
+        const uint8_t disAll[3 + 2] = {0x39, 0x20, 2, 0x00, 0x00};
+        Legacy42Batch ba = processLegacy42Command(s, disAll, sizeof(disAll));
+        assert(ba.intercepted && !s.legacyAdvertising && s.activeHandle == -1);
+        assert(ba.cmdCount == 1 && cmdOp(ba.cmds[0]) == kOpLegacyAdvEnable && ba.cmds[0].bytes[3] == 0x00);
+    }
+
+    // 6. AD-element boundary safe truncation (>31 bytes never emits a split AD element).
+    {
+        // AD1: 3 bytes (Flags), AD2: 20 bytes (Apple Continuity), AD3: 15 bytes (too big -> omitted cleanly)
+        uint8_t big[38] = {};
+        big[0] = 2; big[1] = 0x01; big[2] = 0x1a;
+        big[3] = 19; big[4] = 0xff; big[5] = 0x4c; big[6] = 0x00; big[7] = 0x10;
+        big[23] = 14; big[24] = 0x09;
+        uint8_t out[31];
+        const uint8_t fitted = fitLegacyAdData(big, sizeof(big), out);
+        assert(fitted == 23);
+        assert(out[0] == 2 && out[3] == 19 && out[23] == 0);
+        assert(scoreLegacyAdPayload(out, fitted) == 2);
+    }
+
+    // 7. Live data update (0x2037) on active handle emits single 0x2008 without disabling advertising.
+    {
+        const uint8_t en2[3 + 6] = {0x39, 0x20, 6, 0x01, 0x01, 2, 0x00, 0x00, 0x00};
+        (void)processLegacy42Command(s, en2, sizeof(en2));
+        assert(s.legacyAdvertising && s.activeHandle == 2);
+        uint8_t upd[3 + 4 + 4] = {0x37, 0x20, 8, 2, 0x03, 0x01, 4, 0x03, 0x09, 'O', 'K'};
+        Legacy42Batch bu = processLegacy42Command(s, upd, sizeof(upd));
+        assert(bu.intercepted && bu.cmdCount == 1 && cmdOp(bu.cmds[0]) == kOpLegacyAdvData);
+        assert(bu.cmds[0].bytes[3] == 4 && bu.cmds[0].bytes[6] == 'O' && bu.cmds[0].bytes[7] == 'K');
+    }
+
+    // 8. Clear sets (0x203D) disables legacy adv; HCI Reset (0x0C03) passes through and clears state.
+    {
+        const uint8_t clr[3] = {0x3d, 0x20, 0x00};
+        Legacy42Batch bc = processLegacy42Command(s, clr, sizeof(clr));
+        assert(bc.intercepted && !s.legacyAdvertising && bc.cmdCount == 1 &&
+               cmdOp(bc.cmds[0]) == kOpLegacyAdvEnable && bc.cmds[0].bytes[3] == 0x00);
+
+        const uint8_t rst[3] = {0x03, 0x0c, 0x00};
+        Legacy42Batch br = processLegacy42Command(s, rst, sizeof(rst));
+        assert(!br.intercepted && !s.hasGeneralRandomAddr);
+    }
+
+    // 9. Marker queue ignores unrelated opcodes (e.g. IRK marker 0x1001) and handles wrap/drop/clear.
+    {
+        Legacy42MarkerQueue q {};
+        Legacy42Batch b {};
+        b.originalOpcode = kOpExtSetAdvEnable;
+        b.replyStatus = 0x00;
+        b.replyExtraLen = 0;
+
+        Legacy42MarkerSlot s1 = pushLegacy42Marker(q, b);
+        assert(s1.index == 0 && q.count == 1);
+        uint8_t irkEv[14] = {0x0e, 12, 0x01, 0x01, 0x10, 0x00};
+        bool matched = false;
+        assert(rewriteLegacy42Marker(q, irkEv, sizeof(irkEv), sizeof(irkEv), &matched) == 14 && !matched);
+        assert(q.count == 1);
+
+        dropLegacy42Marker(q, s1);
+        assert(q.count == 0);
+
+        for (int i = 0; i < Legacy42MarkerQueue::kCap; ++i)
+            assert(pushLegacy42Marker(q, b).index >= 0);
+        assert(pushLegacy42Marker(q, b).index == -1);
+        clearLegacy42Markers(q);
+        assert(q.count == 0);
+    }
+
+    puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker: passed");
+    return 0;
+}

@@ -72,6 +72,7 @@ itlwm/hal_iwm/power.cpp
 itlwm/hal_iwm/scan.cpp
 ForbiddenItlwm/IOPCIEDeviceWrapper.cpp
 itlwm/hal_iwm/ItlIwm.cpp
+itlwm/hal_iwm/iwm_awdl.cpp
 ForbiddenItlwm/AWDLBuildGuard.cpp
 itl80211/openbsd/crypto/i31.c
 itl80211/openbsd/crypto/ec_p256_m31.c

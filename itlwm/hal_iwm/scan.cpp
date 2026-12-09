@@ -635,11 +635,26 @@ iwm_get_scan_req_umac_data(struct iwm_softc *sc, struct iwm_scan_req_umac *req)
 int ItlIwm::
 iwm_umac_scan(struct iwm_softc *sc, int bgscan)
 {
+#ifndef AIRPORT_WCL
+    return iwm_umac_scan_owned(sc, bgscan, false);
+}
+
+int ItlIwm::
+iwm_umac_scan_owned(struct iwm_softc *sc, int bgscan, bool native)
+{
+#endif
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
     int scanSSIDLength = ic->ic_des_esslen;
     const uint8_t *scanSSID = ic->ic_des_essid;
     bool scanActive = scanSSIDLength != 0;
+#ifndef AIRPORT_WCL
+    if (native) {
+        scanActive = nativeScan.request.active;
+        scanSSIDLength = nativeScan.request.count ? nativeScan.request.ssids[0].length : 0;
+        scanSSID = nativeScan.request.count ? nativeScan.request.ssids[0].bytes : NULL;
+    }
+#endif
 #ifdef AIRPORT_WCL
     scanActive = AirportWCL::scanUsesProbes(ic->ic_wcl_scan_requested,
         ic->ic_wcl_scan_active);
@@ -740,12 +755,43 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     }
 
     req->ooc_priority = htole32(IWM_SCAN_PRIORITY_HIGH);
+#ifndef AIRPORT_WCL
+    if (native)
+        req->uid = htole32(nativeScan.uid);
+#endif
     
     cmd_data = iwm_get_scan_req_umac_data(sc, req);
     chanparam = iwm_get_scan_req_umac_chan_param(sc, req);
+#ifndef AIRPORT_WCL
+    if (native) {
+        struct iwm_scan_channel_cfg_umac *chan = (struct iwm_scan_channel_cfg_umac *)cmd_data;
+        const uint32_t mask = ItlNativeScan::ssidMask(nativeScan.request);
+        uint8_t nchan = 0;
+        for (struct ieee80211_channel *c = &ic->ic_channels[1];
+             c <= &ic->ic_channels[IEEE80211_CHAN_MAX] && nchan < sc->sc_capa_n_scan_channels; c++) {
+            if (c->ic_flags == 0)
+                continue;
+            const unsigned ch = ieee80211_chan2ieee(ic, c);
+            if (!ItlNativeScan::selected(nativeScan.request, ch))
+                continue;
+            chan->channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
+            chan->iter_count = 1;
+            chan->iter_interval = htole16(0);
+            if (mask && !(c->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS)))
+                chan->flags = htole32(mask);
+            chan++;
+            nchan++;
+        }
+        chanparam->count = nchan;
+    } else
+#endif
     chanparam->count = iwm_umac_scan_fill_channels(sc,
                                                    (struct iwm_scan_channel_cfg_umac *)cmd_data,
                                                    scanActive, bgscan);
+    if (chanparam->count == 0) {
+        ::free(req);
+        return ENOENT;
+    }
     chanparam->flags = 0;
     
     tail_data = (uint8_t*)cmd_data + sizeof(struct iwm_scan_channel_cfg_umac) *
@@ -763,21 +809,43 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     
     /* An empty SSID in an active request is a wildcard probe. */
     if (scanActive) {
-        if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
-            tail->direct_scan[0].id = IEEE80211_ELEMID_SSID;
-            tail->direct_scan[0].len = scanSSIDLength;
-            memcpy(tail->direct_scan[0].ssid, scanSSID,
-                   scanSSIDLength);
-        } else {
-            tailv1->direct_scan[0].id = IEEE80211_ELEMID_SSID;
-            tailv1->direct_scan[0].len = scanSSIDLength;
-            memcpy(tailv1->direct_scan[0].ssid, scanSSID,
-                   scanSSIDLength);
+#ifndef AIRPORT_WCL
+        if (native && nativeScan.request.count > 0) {
+            const uint8_t nssids = nativeScan.request.count < IWM_PROBE_OPTION_MAX ?
+                nativeScan.request.count : IWM_PROBE_OPTION_MAX;
+            for (uint8_t s = 0; s < nssids; ++s) {
+                if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+                    tail->direct_scan[s].id = IEEE80211_ELEMID_SSID;
+                    tail->direct_scan[s].len = nativeScan.request.ssids[s].length;
+                    memcpy(tail->direct_scan[s].ssid, nativeScan.request.ssids[s].bytes,
+                           nativeScan.request.ssids[s].length);
+                } else {
+                    tailv1->direct_scan[s].id = IEEE80211_ELEMID_SSID;
+                    tailv1->direct_scan[s].len = nativeScan.request.ssids[s].length;
+                    memcpy(tailv1->direct_scan[s].ssid, nativeScan.request.ssids[s].bytes,
+                           nativeScan.request.ssids[s].length);
+                }
+            }
+            req->general_flags |= htole16(IWM_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
+        } else
+#endif
+        {
+            if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+                tail->direct_scan[0].id = IEEE80211_ELEMID_SSID;
+                tail->direct_scan[0].len = scanSSIDLength;
+                if (scanSSID && scanSSIDLength > 0)
+                    memcpy(tail->direct_scan[0].ssid, scanSSID, scanSSIDLength);
+            } else {
+                tailv1->direct_scan[0].id = IEEE80211_ELEMID_SSID;
+                tailv1->direct_scan[0].len = scanSSIDLength;
+                if (scanSSID && scanSSIDLength > 0)
+                    memcpy(tailv1->direct_scan[0].ssid, scanSSID, scanSSIDLength);
+            }
+            if (scanSSIDLength != 0)
+                req->general_flags |= htole16(IWM_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
         }
-        if (scanSSIDLength != 0)
-            req->general_flags |= htole32(IWM_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
     } else
-        req->general_flags |= htole32(IWM_UMAC_SCAN_GEN_FLAGS_PASSIVE);
+        req->general_flags |= htole16(IWM_UMAC_SCAN_GEN_FLAGS_PASSIVE);
     
     if (isset(sc->sc_enabled_capa,
               IWM_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT) &&
@@ -950,6 +1018,11 @@ iwm_scan(struct iwm_softc *sc)
     struct ieee80211com *ic = &sc->sc_ic;
     struct _ifnet *ifp = IC2IFP(ic);
     int err;
+
+#ifndef AIRPORT_WCL
+    if (nativeScan.busy())
+        return EBUSY;
+#endif
     
     if (sc->sc_flags & IWM_FLAG_BGSCAN) {
         err = iwm_scan_abort(sc);
@@ -983,6 +1056,9 @@ iwm_scan(struct iwm_softc *sc)
         ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
     
     sc->sc_flags |= IWM_FLAG_SCANNING;
+#ifndef AIRPORT_WCL
+    nativeNormalScanInFlight = true;
+#endif
     if (ifp->if_flags & IFF_DEBUG)
         XYLog("%s: %s -> %s\n", ifp->if_xname,
               ieee80211_state_name[ic->ic_state],
@@ -1005,7 +1081,11 @@ iwm_bgscan(struct ieee80211com *ic)
     struct iwm_softc *sc = (struct iwm_softc *)IC2IFP(ic)->if_softc;
     ItlIwm *that = container_of(sc, ItlIwm, com);
     int err;
-    
+
+#ifndef AIRPORT_WCL
+    if (that->nativeScan.busy())
+        return 0;
+#endif
     if (sc->sc_flags & IWM_FLAG_SCANNING)
         return 0;
     
@@ -1073,3 +1153,92 @@ iwm_scan_abort(struct iwm_softc *sc)
         sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
     return err;
 }
+
+#ifndef AIRPORT_WCL
+IOReturn ItlIwm::
+startNativeScan(const ItlNativeScan::Request &request)
+{
+    int offFlag = 0;
+    if (PE_parse_boot_argn("-iwmnativescanoff", &offFlag, sizeof(offFlag)))
+        return kIOReturnUnsupported;
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *owner, void *input, void *, void *) -> IOReturn {
+                return static_cast<ItlIwm *>(owner)->startNativeScan(
+                    *static_cast<const ItlNativeScan::Request *>(input));
+            }, this, const_cast<ItlNativeScan::Request *>(&request));
+    }
+    struct iwm_softc *sc = &com;
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (!isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN))
+        return kIOReturnUnsupported;
+    if (dmaDetaching || isShutDown() || (sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
+        !(ic->ic_if.if_flags & IFF_RUNNING) || ic->ic_state <= IEEE80211_S_INIT)
+        return kIOReturnNotReady;
+    if (nativeScan.busy() || nativeScanSubmitting ||
+        ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+        return kIOReturnBusy;
+    bool usable = false;
+    for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
+        if (ic->ic_channels[i].ic_flags && ItlNativeScan::selected(request, i))
+            usable = true;
+    if (!usable)
+        return kIOReturnUnsupported;
+    nativeScan.begin(request);
+    if (nativeNormalScanInFlight || (sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)))
+        return kIOReturnSuccess;
+    const int error = submitNativeScan();
+    return error ? kIOReturnError : kIOReturnSuccess;
+}
+
+int ItlIwm::
+submitNativeScan()
+{
+    struct iwm_softc *sc = &com;
+    const uint32_t uid = nativeScan.uid;
+    const int generation = sc->sc_generation;
+    nativeScan.submitted = true;
+    const bool connected = sc->sc_ic.ic_state == IEEE80211_S_RUN;
+    sc->sc_flags |= connected ? IWM_FLAG_BGSCAN : IWM_FLAG_SCANNING;
+    nativeScanSubmitting = true;
+    const int error = iwm_umac_scan_owned(sc, connected ? 1 : 0, true);
+    if (generation != sc->sc_generation || uid != nativeScan.uid)
+        return EIO;
+    nativeScanSubmitting = false;
+    if (error && nativeScan.pending) {
+        nativeScan.submitted = false;
+        nativeScan.finish(error);
+        sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+    }
+    return error;
+}
+
+IOReturn ItlIwm::
+pollNativeScan(bool cancel)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *owner, void *stop, void *, void *) -> IOReturn {
+                return static_cast<ItlIwm *>(owner)->pollNativeScan(stop != nullptr);
+            }, this, cancel ? this : nullptr);
+    }
+    struct iwm_softc *sc = &com;
+    if (nativeScan.pending && cancel) {
+        const uint32_t uid = nativeScan.uid;
+        const bool submitted = nativeScan.submitted;
+        nativeScan.cancel(ETIMEDOUT);
+        if (submitted) {
+            struct iwm_umac_scan_abort command = {};
+            command.uid = htole32(uid);
+            (void)iwm_send_cmd_pdu(sc, IWM_WIDE_ID(IWM_LONG_GROUP, IWM_SCAN_ABORT_UMAC),
+                                   0, sizeof(command), &command);
+        }
+    }
+    if (nativeScan.pending && !nativeScan.submitted && !nativeNormalScanInFlight &&
+        !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)))
+        (void)submitNativeScan();
+    if (nativeScan.pending)
+        return kIOReturnBusy;
+    return nativeScan.result ? kIOReturnAborted : kIOReturnSuccess;
+}
+#endif

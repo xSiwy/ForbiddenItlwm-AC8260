@@ -509,6 +509,34 @@ struct iwm_ba_task_data {
     uint32_t        stop_tidmask;
 };
 
+#define IWM_AWDL_MAC_ID 1
+#define IWM_AWDL_PHY_ID 1
+#define IWM_AWDL_STA_ID IWM_MONITOR_STA_ID
+
+struct iwm_awdl_state {
+    bool enabled;
+    bool flags_read;
+    bool mac_active;
+    bool binding_active;
+    bool sta_active;
+    bool txq_active;
+    bool te_active;
+    uint8_t channel;
+    uint16_t mac_id;
+    uint16_t mac_color;
+    uint16_t phy_id;
+    uint32_t te_uid;
+    uint32_t te_starts;
+    uint32_t te_ends;
+    uint32_t te_errors;
+    uint32_t rx_action;
+    uint32_t rx_data;
+    uint32_t tx_sent;
+    uint32_t tx_ok;
+    uint32_t tx_fail;
+    uint32_t duration_override_tu;
+};
+
 struct iwm_softc {
 	struct device sc_dev;
 	struct ieee80211com sc_ic;
@@ -518,6 +546,7 @@ struct iwm_softc {
 	struct ieee80211_amrr sc_amrr;
 	CTimeout *sc_calib_to;
 	CTimeout *sc_led_blink_to;
+	CTimeout *sc_awdl_to;
     pci_intr_handle_t ih;
 
 	struct task		init_task; /* NB: not reference-counted */
@@ -707,6 +736,7 @@ struct iwm_softc {
         struct iwl_lq_sta rs_drv;
     } lq_sta;
     int tx_protection;
+    struct iwm_awdl_state sc_awdl;
 };
 
 struct iwm_node {

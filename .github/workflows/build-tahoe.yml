@@ -1,0 +1,146 @@
+name: Build ForbiddenItlwm & BTLEAdvFixup (AC 8260 / macOS 26 Tahoe)
+
+on:
+  push:
+    branches: [ac8260-tahoe, main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "macOS target to build"
+        required: false
+        default: "tahoe"
+        type: choice
+        options:
+          - tahoe
+          - sequoia
+          - sonoma
+
+jobs:
+  build-ac8260:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BUILD_TARGET: ${{ inputs.target || 'tahoe' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host C++ unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/host_tests
+          for t in \
+            tests/iwm_ac8260_helpers.cpp \
+            tests/btleadv_legacy42.cpp \
+            tests/btleadv_hci.cpp \
+            tests/btleadv_irk.cpp \
+            tests/btleadv_verify.cpp \
+            tests/native_scan.cpp
+          do
+            echo "=== Compiling & running $t ==="
+            clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -IBTLEAdvFixup "$t" -o /tmp/host_tests/test_bin
+            /tmp/host_tests/test_bin
+          done
+
+      - name: Run portable Python verification tests
+        run: |
+          set -euo pipefail
+          for py in \
+            tests/country_lar_policy.py \
+            tests/ht_primary_channel.py \
+            tests/native_scan_driver.py \
+            tests/native_scan_notifications.py
+          do
+            if [ -f "$py" ]; then
+              echo "=== Running $py ==="
+              python3 "$py"
+            fi
+          done
+
+      - name: Fetch MacKernelSDK and Lilu DEBUG SDK
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+          mkdir -p /tmp/btle_tree
+          ln -s "$PWD/MacKernelSDK" /tmp/btle_tree/MacKernelSDK
+          LILU_URL=$(python3 - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/acidanthera/Lilu/releases/latest",
+              headers={"User-Agent": "ForbiddenItlwm-AC8260-CI"}
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  data = json.loads(r.read().decode())
+              for asset in data.get("assets", []):
+                  name = asset.get("name", "")
+                  if "DEBUG" in name.upper() and name.endswith(".zip"):
+                      print(asset["browser_download_url"])
+                      raise SystemExit(0)
+          except Exception:
+              pass
+          print("https://github.com/acidanthera/Lilu/releases/download/1.7.0/Lilu-1.7.0-DEBUG.zip")
+          PY
+          )
+          echo "Downloading Lilu DEBUG SDK from: $LILU_URL"
+          curl -fsSL "$LILU_URL" -o /tmp/lilu-debug.zip
+          unzip -q /tmp/lilu-debug.zip -d /tmp/lilu_extract
+          LILU_KEXT=$(find /tmp/lilu_extract -maxdepth 3 -name "Lilu.kext" -type d | head -n 1)
+          test -n "$LILU_KEXT"
+          cp -R "$LILU_KEXT" /tmp/btle_tree/Lilu.kext
+          test -f /tmp/btle_tree/Lilu.kext/Contents/Resources/Library/plugin_start.cpp
+
+      - name: Build ForbiddenItlwm.kext
+        run: |
+          set -euo pipefail
+          python3 tools/build.py --target "$BUILD_TARGET" --out build/wifi -j 4
+
+      - name: Build BTLEAdvFixup.kext
+        run: |
+          set -euo pipefail
+          python3 tools/build_btleadv.py --target "$BUILD_TARGET" --tree /tmp/btle_tree --out build/btle
+
+      - name: Package release archive & checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp -R build/wifi/ForbiddenItlwm.kext dist/
+          cp -R build/btle/BTLEAdvFixup.kext dist/
+          cat > dist/BOOT-ARGS-AC8260.txt <<'EOF'
+          ForbiddenItlwm + BTLEAdvFixup (Dell Latitude 5410 / Intel AC 8260 + BT 4.2 8087:0A2B / macOS 26 Tahoe)
+          ======================================================================================================
+
+          Phase 1 (Stable 2.4/5 GHz native Wi-Fi + BT fix, AWDL & BT4.2 translator OFF):
+            -v debug=0x100 keepsyms=1 -igfxblt -vi2c-force-polling -btleadv
+
+          Phase 2 + 3 (Enable experimental ItlIwm AC 8260 AWDL Coex + BT 4.2 Legacy Adv Translator):
+            -v debug=0x100 keepsyms=1 -igfxblt -vi2c-force-polling -btleadv -btlelegacy42 -iwmawdltest
+
+          Optional tuning flags:
+            iwmawdlch=149       Force AWDL social channel (6, 44, or 149; default 149 on 5GHz)
+            iwmawdldur=32       Force P2P_DEV listen window in TU (16..100)
+
+          Independent kill-switches (no rebuild required):
+            -iwmmacinplaceoff   Disable in-place MAC apply on ItlIwm (fall back to firmware reload)
+            -iwmnativescanoff   Disable native scan path on non-WCL builds
+            -iwmawdloff         Disable ItlIwm AWDL Coex immediately
+            -itlawdloff         Disable AWDL globally
+            -btlelegacyoff      Disable BT 4.2 Legacy Adv translator immediately
+
+          macOS Diagnostics (run in Terminal):
+            ioreg -l | grep -E "ItlIwm|ItlwmLeaveNetwork|BTLEAdvLegacy42|BTLEAdvVerify"
+          EOF
+          (
+            cd dist
+            shasum -a 256 ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm BTLEAdvFixup.kext/Contents/MacOS/BTLEAdvFixup > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            zip -r -q "../ForbiddenItlwm-AC8260-${BUILD_TARGET}.zip" ForbiddenItlwm.kext BTLEAdvFixup.kext SHA256SUMS.txt BOOT-ARGS-AC8260.txt
+          )
+
+      - name: Upload built kexts artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForbiddenItlwm-AC8260-${{ env.BUILD_TARGET }}
+          path: ForbiddenItlwm-AC8260-${{ env.BUILD_TARGET }}.zip
+          retention-days: 30

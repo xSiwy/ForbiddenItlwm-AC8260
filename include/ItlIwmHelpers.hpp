@@ -1,0 +1,164 @@
+// Kernel-free helpers for Intel AC 8260 (hal_iwm / ItlIwm) Wi-Fi stability and AWDL coex.
+// Kept free of IOKit/net80211 types so host unit tests (tests/iwm_ac8260_helpers.cpp) can verify all logic.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace ItlIwmAC8260 {
+
+// Mirrors IWM_FLAG_* bit positions from itlwm/hal_iwm/if_iwmvar.h without pulling in kernel headers.
+enum : uint32_t {
+    kFlagRfkill        = 0x02,
+    kFlagScanning      = 0x04,
+    kFlagMacActive     = 0x08,
+    kFlagBindingActive = 0x10,
+    kFlagStaActive     = 0x20,
+    kFlagTeActive      = 0x40,
+    kFlagHwErr         = 0x80,
+    kFlagShutdown      = 0x100,
+    kFlagBgscan        = 0x200,
+};
+
+// Mirrors enum ieee80211_state values used for MAC-in-place eligibility.
+enum : int {
+    kStateInit = 0,
+    kStateScan = 1,
+    kStateAuth = 2,
+    kStateAssoc = 3,
+    kStateRun = 4,
+};
+
+struct MacApplyInput {
+    bool running;
+    int icState;
+    uint32_t scFlags;
+    bool macInPlaceOff;
+    bool umacScan;
+};
+
+// Whether ItlIwm::applyMacAddress() may update ic_myaddr and re-send IWM_SCAN_CFG_CMD in place
+// instead of tearing down and reloading firmware. Only safe while idle/scanning with no active
+// MAC/STA context and no scan currently running on the firmware.
+inline bool canApplyMacInPlace(const MacApplyInput &in)
+{
+    if (!in.running || in.macInPlaceOff || !in.umacScan)
+        return false;
+    if (in.icState > kStateScan)
+        return false;
+    const uint32_t blocking = kFlagMacActive | kFlagStaActive | kFlagHwErr |
+                              kFlagShutdown | kFlagRfkill | kFlagScanning | kFlagBgscan;
+    return (in.scFlags & blocking) == 0;
+}
+
+struct LeaveBssInput {
+    bool leaving;
+    bool isSta;
+    bool isRun;
+    bool hasBss;
+    bool portValid;
+    bool running;
+    bool staActive;
+    uint32_t scFlags;
+    bool mfp;
+    bool txRxProt;
+    bool ccmp;
+};
+
+inline bool shouldSendLeaveDeauth(const LeaveBssInput &in)
+{
+    if (in.leaving || !in.isSta || !in.isRun || !in.hasBss || !in.portValid || !in.running || !in.staActive)
+        return false;
+    const uint32_t blocking = kFlagHwErr | kFlagRfkill | kFlagShutdown;
+    return (in.scFlags & blocking) == 0;
+}
+
+inline bool shouldProtectLeaveDeauth(const LeaveBssInput &in)
+{
+    return in.mfp && in.txRxProt && in.ccmp;
+}
+
+// AWDL coex helpers for ItlIwm (Intel AC 8260 / iwm-8000C-36.ucode).
+static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+
+inline bool isAwdlCoexEnabled(bool optInFlag, bool iwmOffFlag, bool globalAwdlOffFlag, bool buildAllowed)
+{
+    return optInFlag && !iwmOffFlag && !globalAwdlOffFlag && buildAllowed;
+}
+
+// Validates and chooses an AWDL social channel (6 on 2.4 GHz, 44 or 149 on 5 GHz).
+inline uint8_t selectAwdlChannel(uint8_t requested, bool band5GHzSupported)
+{
+    if (requested == 6)
+        return 6;
+    if (band5GHzSupported && (requested == 44 || requested == 149))
+        return requested;
+    return band5GHzSupported ? 149 : 6;
+}
+
+struct AwdlCoexWindow {
+    uint32_t listenDurationTU;
+    uint32_t tickIntervalMs;
+};
+
+// Conservative time-sharing budget so 2.4/5 GHz STA throughput stays responsive while P2P_DEV
+// time-events listen on the AWDL social channel.
+inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDurationTU)
+{
+    AwdlCoexWindow w {};
+    if (overrideDurationTU >= 16 && overrideDurationTU <= 100) {
+        w.listenDurationTU = overrideDurationTU;
+    } else {
+        w.listenDurationTU = staAssociated ? 32 : 48;
+    }
+    w.tickIntervalMs = staAssociated ? 120 : 80;
+    return w;
+}
+
+inline bool sameMac(const uint8_t *a, const uint8_t *b)
+{
+    for (unsigned i = 0; i < 6; ++i)
+        if (a[i] != b[i])
+            return false;
+    return true;
+}
+
+// Identifies an unprotected AWDL Vendor Specific Action frame (0xD0, BSSID 00:25:00:ff:94:73,
+// category 0x7F, Apple OUI 00:17:f2, type 0x08).
+inline bool isAwdlActionFrame(const uint8_t *frame, size_t len)
+{
+    if (!frame || len < 29)
+        return false;
+    if (frame[0] != 0xd0)
+        return false;
+    if (!sameMac(frame + 16, kAwdlBssid))
+        return false;
+    return frame[24] == 0x7f && frame[25] == 0x00 && frame[26] == 0x17 &&
+           frame[27] == 0xf2 && frame[28] == 0x08;
+}
+
+// Identifies an AWDL 802.11 Data / QoS Data frame (type=2, ToDS=0/FromDS=0, BSSID in addr3).
+inline bool isAwdlDataFrame(const uint8_t *frame, size_t len)
+{
+    if (!frame || len < 24)
+        return false;
+    const uint8_t type = frame[0] & 0x0c;
+    const uint8_t subtype = frame[0] & 0xf0;
+    if (type != 0x08) // IEEE80211_FC0_TYPE_DATA
+        return false;
+    // Exclude Null / QoS-Null data frames (bit 6 = 0x40 in FC0).
+    if (subtype & 0x40)
+        return false;
+    // AWDL data frames are IBSS/NoDS (ToDS=0, FromDS=0).
+    if ((frame[1] & 0x03) != 0)
+        return false;
+    return sameMac(frame + 16, kAwdlBssid);
+}
+
+// Computes the DQA TX queue index for management frames on ItlIwm.
+inline int mgmtTxQueueIndex(bool dqaSupported, int dqaMinMgmtQueue, int ac)
+{
+    return dqaSupported ? (dqaMinMgmtQueue + ac) : ac;
+}
+
+} // namespace ItlIwmAC8260

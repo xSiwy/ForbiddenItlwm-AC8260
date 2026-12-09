@@ -32,6 +32,7 @@
 #include <HAL/ItlHalService.hpp>
 #include <HAL/ItlDriverInfo.hpp>
 #include <HAL/ItlDriverController.hpp>
+#include <ItlIwmHelpers.hpp>
 
 class ItlIwm : public ItlHalService, ItlDriverInfo, ItlDriverController {
     OSDeclareDefaultStructors(ItlIwm)
@@ -59,11 +60,20 @@ public:
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     virtual struct ieee80211com *get80211Controller() override;
+    void leaveNetwork() override;
+    void iwm_leave_bss(struct iwm_softc *sc);
+#ifndef AIRPORT_WCL
+    IOReturn startNativeScan(const ItlNativeScan::Request &request) override;
+    IOReturn pollNativeScan(bool cancel) override;
+    int iwm_umac_scan_owned(struct iwm_softc *sc, int bgscan, bool native);
+    int submitNativeScan();
+#endif
 #ifdef AIRPORT_WCL
     IOReturn setScanHomeAwayTime(uint32_t milliseconds) override {
         com.sc_ic.ic_wcl_scan_away_time_ms = milliseconds;
         return kIOReturnSuccess;
     }
+    IOReturn applyMacAddress() override;
 #endif
     
     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
@@ -437,6 +447,23 @@ public:
     static void    iwm_init_task(void *);
     int    iwm_activate(struct iwm_softc *, int);
     int    iwm_resume(struct iwm_softc *);
+
+    // AWDL coex (opt-in via -iwmawdltest; implemented in iwm_awdl.cpp)
+    void   iwm_awdl_init_flags(struct iwm_softc *);
+    void   iwm_awdl_on_hw_up(struct iwm_softc *);
+    void   iwm_awdl_on_stop(struct iwm_softc *);
+    static void iwm_awdl_timeout(void *);
+    void   iwm_awdl_tick(struct iwm_softc *);
+    bool   iwm_awdl_rx_observe(struct iwm_softc *, mbuf_t, int, int);
+    void   iwm_awdl_time_event_notif(struct iwm_softc *, uint32_t, uint32_t);
+    int    iwm_awdl_setup_context(struct iwm_softc *, uint8_t);
+    void   iwm_awdl_teardown_context(struct iwm_softc *);
+    int    iwm_awdl_phy_ctxt_20mhz(struct iwm_softc *, struct iwm_phy_ctxt *, uint8_t, uint32_t);
+    int    iwm_awdl_start_listen_te(struct iwm_softc *, uint32_t);
+    void   iwm_awdl_stop_listen_te(struct iwm_softc *);
+    int    iwm_awdl_tx_frame(struct iwm_softc *, mbuf_t, uint8_t);
+    void   iwm_awdl_tx_complete(struct iwm_softc *, bool);
+    void   iwm_awdl_publish_diag(struct iwm_softc *);
     
     
     
@@ -445,6 +472,11 @@ public:
     IOPCIDevice *pciNub;
     struct pci_attach_args pci;
     struct iwm_softc com;
+#ifndef AIRPORT_WCL
+    ItlNativeScan::State nativeScan;
+    bool nativeScanSubmitting;
+    bool nativeNormalScanInFlight;
+#endif
 };
 
 #endif /* ItlIwm_hpp */

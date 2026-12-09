@@ -1312,6 +1312,26 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             case IWM_SCAN_COMPLETE_UMAC: {
                 struct iwm_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_complete *);
+#ifndef AIRPORT_WCL
+                if (!IWM_NOTIF_FITS(pkt, struct iwm_umac_scan_complete))
+                    break;
+                const uint32_t uid = le32toh(notif->uid);
+                if (nativeScan.owns(uid)) {
+                    if (nativeScan.pending)
+                        nativeScan.finish(notif->status == IWM_SCAN_OFFLOAD_COMPLETED ? 0 : ECANCELED);
+                    nativeScan.draining = nativeScan.submitted = false;
+                    sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+                    break;
+                }
+                if (uid || nativeScan.submitted)
+                    break;
+                nativeNormalScanInFlight = false;
+                if (nativeScan.pending) {
+                    sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+                    (void)submitNativeScan();
+                    break;
+                }
+#endif
                 iwm_endscan(sc);
                 break;
             }
@@ -1319,6 +1339,12 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             case IWM_SCAN_ITERATION_COMPLETE_UMAC: {
                 struct iwm_umac_scan_iter_complete_notif *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_iter_complete_notif *);
+#ifndef AIRPORT_WCL
+                if (!IWM_NOTIF_FITS(pkt, struct iwm_umac_scan_iter_complete_notif))
+                    break;
+                if (le32toh(notif->uid) || nativeScan.busy())
+                    break;
+#endif
                 iwm_endscan(sc);
                 break;
             }
@@ -1336,16 +1362,19 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 
             case IWM_TIME_EVENT_NOTIFICATION: {
                 struct iwm_time_event_notif *notif;
-                uint32_t action;
+                uint32_t action, uid;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_time_event_notif *);
                 if (!IWM_NOTIF_FITS(pkt, struct iwm_time_event_notif))
                     break;
                 
-                if (sc->sc_time_event_uid != le32toh(notif->unique_id))
-                    break;
+                uid = le32toh(notif->unique_id);
                 action = le32toh(notif->action);
-                if (action & IWM_TE_V2_NOTIF_HOST_EVENT_END)
-                    sc->sc_flags &= ~IWM_FLAG_TE_ACTIVE;
+                if (sc->sc_time_event_uid == uid) {
+                    if (action & IWM_TE_V2_NOTIF_HOST_EVENT_END)
+                        sc->sc_flags &= ~IWM_FLAG_TE_ACTIVE;
+                } else if (sc->sc_awdl.enabled) {
+                    iwm_awdl_time_event_notif(sc, uid, action);
+                }
                 break;
             }
                 

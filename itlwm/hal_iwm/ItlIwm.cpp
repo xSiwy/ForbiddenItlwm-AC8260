@@ -106,6 +106,10 @@ releaseAll()
         timeout_del(&com.sc_led_blink_to);
         timeout_free(&com.sc_led_blink_to);
     }
+    if (com.sc_awdl_to) {
+        timeout_del(&com.sc_awdl_to);
+        timeout_free(&com.sc_awdl_to);
+    }
     if (intrHandler) {
         if (intrHandler->intr && intrHandler->workloop) {
 //            intrHandler->intr->disable();
@@ -258,4 +262,134 @@ getTxNSS()
     return iwm_mimo_enabled(&com) &&
     (com.sc_ic.ic_bss != NULL && com.sc_ic.ic_bss->ni_rx_nss > 1) ?
     2 : 1;
+}
+
+#ifdef AIRPORT_WCL
+static uint32_t iwmMacInPlaceApplied;
+
+IOReturn ItlIwm::
+applyMacAddress()
+{
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return kIOReturnUnsupported;
+    if (!loop->inGate())
+        return gate->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                return static_cast<ItlIwm *>(arg0)->applyMacAddress();
+            }, this);
+
+    struct iwm_softc *sc = &com;
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct _ifnet *ifp = IC2IFP(ic);
+    int offFlag = 0;
+    const bool macInPlaceOff = PE_parse_boot_argn("-iwmmacinplaceoff", &offFlag, sizeof(offFlag));
+    const ItlIwmAC8260::MacApplyInput check = {
+        (ifp->if_flags & IFF_RUNNING) != 0,
+        static_cast<int>(ic->ic_state),
+        static_cast<uint32_t>(sc->sc_flags),
+        macInPlaceOff,
+        isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN) != 0,
+    };
+    if (!ItlIwmAC8260::canApplyMacInPlace(check))
+        return kIOReturnUnsupported;
+
+    uint8_t previous[ETHER_ADDR_LEN];
+    IEEE80211_ADDR_COPY(previous, ic->ic_myaddr);
+    IEEE80211_ADDR_COPY(ic->ic_myaddr, ((struct arpcom *)ifp)->ac_enaddr);
+
+    // iwm_config_umac_scan sleeps with the gate released; only roll back if firmware wasn't restarted.
+    const int generation = sc->sc_generation;
+    if (iwm_config_umac_scan(sc) != 0 && generation == sc->sc_generation) {
+        IEEE80211_ADDR_COPY(ic->ic_myaddr, previous);
+        return kIOReturnUnsupported;
+    }
+    ++iwmMacInPlaceApplied;
+    IORegistryEntry::getRegistryRoot()->setProperty("ItlIwmMacInPlaceApplied", iwmMacInPlaceApplied, 32);
+    return kIOReturnSuccess;
+}
+#endif
+
+static uint32_t iwmLeaveSent, iwmLeaveProtected, iwmLeaveDrained, iwmLeaveTimedOut;
+static int iwmLeaveWait;
+static bool iwmLeaving;
+
+void ItlIwm::
+leaveNetwork()
+{
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return;
+    if (!loop->inGate()) {
+        gate->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                static_cast<ItlIwm *>(arg0)->leaveNetwork();
+                return kIOReturnSuccess;
+            }, this);
+        return;
+    }
+    iwm_leave_bss(&com);
+}
+
+void ItlIwm::
+iwm_leave_bss(struct iwm_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_node *ni = ic->ic_bss;
+    struct _ifnet *ifp = IC2IFP(ic);
+    const int qid = ItlIwmAC8260::mgmtTxQueueIndex(
+        isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT) != 0,
+        IWM_DQA_MIN_MGMT_QUEUE,
+        EDCA_AC_BE);
+    if (qid < 0 || qid >= static_cast<int>(nitems(sc->txq)))
+        return;
+
+    const ItlIwmAC8260::LeaveBssInput check = {
+        iwmLeaving,
+        ic->ic_opmode == IEEE80211_M_STA,
+        ic->ic_state == IEEE80211_S_RUN,
+        ni != NULL,
+        ni != NULL && ni->ni_port_valid != 0,
+        (ifp->if_flags & IFF_RUNNING) != 0,
+        (sc->sc_flags & IWM_FLAG_STA_ACTIVE) != 0,
+        static_cast<uint32_t>(sc->sc_flags),
+        ni != NULL && (ni->ni_flags & IEEE80211_NODE_MFP) != 0,
+        ni != NULL && (ni->ni_flags & IEEE80211_NODE_TXRXPROT) == IEEE80211_NODE_TXRXPROT,
+        ni != NULL && ni->ni_pairwise_key.k_cipher == IEEE80211_CIPHER_CCMP,
+    };
+    if (!ItlIwmAC8260::shouldSendLeaveDeauth(check))
+        return;
+
+    const uint32_t saved = ni->ni_flags;
+    const bool protect = ItlIwmAC8260::shouldProtectLeaveDeauth(check);
+    if (protect)
+        ni->ni_flags |= IEEE80211_NODE_TXMGMTPROT;
+    IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+    ni->ni_flags = (ni->ni_flags & ~IEEE80211_NODE_TXMGMTPROT) | (saved & IEEE80211_NODE_TXMGMTPROT);
+    ++iwmLeaveSent;
+    if (protect)
+        ++iwmLeaveProtected;
+
+    const int generation = sc->sc_generation;
+    uint64_t limit = 0;
+    clock_interval_to_deadline(100, kMillisecondScale, &limit);
+    bool drained = sc->txq[qid].queued == 0;
+    iwmLeaving = true;
+    while (!drained && generation == sc->sc_generation) {
+        AbsoluteTime step;
+        clock_interval_to_deadline(5, kMillisecondScale, reinterpret_cast<uint64_t *>(&step));
+        if (*reinterpret_cast<const uint64_t *>(&step) > limit)
+            break;
+        (void)getMainCommandGate()->commandSleep(&iwmLeaveWait, step, THREAD_UNINT);
+        drained = sc->txq[qid].queued == 0;
+    }
+    iwmLeaving = false;
+    ++(drained ? iwmLeaveDrained : iwmLeaveTimedOut);
+
+    char text[96];
+    snprintf(text, sizeof(text), "deauth sent %u (protected %u); sent in time %u, timed out %u",
+             iwmLeaveSent, iwmLeaveProtected, iwmLeaveDrained, iwmLeaveTimedOut);
+    IORegistryEntry::getRegistryRoot()->setProperty("ItlwmLeaveNetwork", text);
 }

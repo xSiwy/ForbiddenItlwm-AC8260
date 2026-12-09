@@ -940,6 +940,10 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
         chanidx = ieee80211_chan2ieee(ic, ic->ic_ibss_chan);
     
     wh = mtod(m, struct ieee80211_frame *);
+    if (sc->sc_awdl.enabled &&
+        iwm_awdl_rx_observe(sc, m, chanidx, rxi->rxi_rssi + IWM_MIN_DBM)) {
+        return;
+    }
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwm_ccmp_decap(sc, m, ni, rxi) != 0) {
@@ -1359,6 +1363,18 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
         bool flushed = false;
         if (txd->m != NULL) {
             skb_freed++;
+            const bool acked = (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_SUCCESS ||
+                               (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_DIRECT_DONE;
+            if (sc->sc_awdl.enabled &&
+                (qid == IWM_DQA_P2P_DEVICE_QUEUE || qid == IWM_DQA_AUX_QUEUE) &&
+                txd->in == NULL) {
+                iwm_awdl_tx_complete(sc, acked);
+                iwm_reset_sched(sc, ring->qid, ring->tail, IWM_AWDL_STA_ID);
+                iwm_txd_done(sc, txd);
+                ring->queued--;
+                ring->tail = (ring->tail + 1) % IWM_TX_RING_COUNT;
+                continue;
+            }
 
             memset(&info->status, 0, sizeof(info->status));
             info->flags &= ~(IEEE80211_TX_STAT_ACK | IEEE80211_TX_STAT_TX_FILTERED);
@@ -1998,7 +2014,7 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
     uint8_t sec_ctl = 0;
     uint16_t bc_ent;
     struct iwm_tx_ring *txq = &sc->txq[qid];
-    iwm_tx_cmd *tx = (struct iwm_tx_cmd *)txq->cmd;
+    iwm_tx_cmd *tx = (struct iwm_tx_cmd *)txq->cmd[cur].data;
     sec_ctl = tx->sec_ctl;
 
     scd_bc_tbl = (struct iwm_agn_scd_bc_tbl *)sc->sched_dma.vaddr;
@@ -2017,7 +2033,7 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
     }
 
     len = howmany(len, 4);
-    bc_ent = htole16(len | (IWM_STATION_ID << 12));
+    bc_ent = htole16(len | ((sta_id & 0xf) << 12));
     scd_bc_tbl[qid].tfd_offset[cur] = bc_ent;
     if (cur < IWM_TFD_QUEUE_SIZE_BC_DUP) {
         scd_bc_tbl[qid].tfd_offset[IWM_TFD_QUEUE_SIZE_MAX + cur] = bc_ent;
@@ -3533,6 +3549,8 @@ iwm_init_hw(struct iwm_softc *sc)
               DEVNAME(sc), err);
         goto err;
     }
+
+    iwm_awdl_on_hw_up(sc);
     
 err:
     iwm_nic_unlock(sc);
@@ -3716,6 +3734,11 @@ iwm_stop(struct _ifnet *ifp)
     
     //    rw_assert_wrlock(&sc->ioctl_rwl);
     
+    // Stop any experimental AWDL coex context and politely deauthenticate from the AP
+    // before shutting down the firmware (#130).
+    iwm_awdl_on_stop(sc);
+    iwm_leave_bss(sc);
+
     sc->sc_flags |= IWM_FLAG_SHUTDOWN; /* Disallow new tasks. */
     
     /* Cancel scheduled tasks and let any stale tasks finish up. */
@@ -3747,6 +3770,10 @@ iwm_stop(struct _ifnet *ifp)
     ic->ic_wcl_scan_ssid_length = 0;
     if (ic->ic_event_handler)
         ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
+#else
+    nativeScan.reset(ECANCELED);
+    nativeScanSubmitting = false;
+    nativeNormalScanInFlight = false;
 #endif
     ifq_flush(&ifp->if_snd);
     ifq_clr_oactive(&ifp->if_snd);
@@ -3775,6 +3802,7 @@ iwm_stop(struct _ifnet *ifp)
     sc->ns_nstate = IEEE80211_S_INIT;
     
     timeout_del(&sc->sc_calib_to); /* XXX refcount? */
+    timeout_del(&sc->sc_awdl_to);
     for (i = 0; i < nitems(sc->sc_rxba_data); i++) {
         struct iwm_rxba_data *rxba = &sc->sc_rxba_data[i];
         iwm_clear_reorder_buffer(sc, rxba);
@@ -4946,6 +4974,8 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
 #endif
     timeout_set(&sc->sc_calib_to, iwm_calib_timeout, sc);
     timeout_set(&sc->sc_led_blink_to, iwm_led_blink_timeout, sc);
+    timeout_set(&sc->sc_awdl_to, iwm_awdl_timeout, sc);
+    iwm_awdl_init_flags(sc);
     for (i = 0; i < nitems(sc->sc_rxba_data); i++) {
         struct iwm_rxba_data *rxba = &sc->sc_rxba_data[i];
         rxba->baid = IWM_RX_REORDER_DATA_INVALID_BAID;
