@@ -59,7 +59,7 @@ static BTLEAdv::Legacy42MarkerQueue legacy42Queue {};
 static IOLock *legacy42SendLock {};
 static uint64_t legacy42MarkerSinceNs {};
 static uint32_t legacy42Translated {}, legacy42Advertised {}, legacy42Rewritten {},
-                legacy42SendFailures {}, legacy42Expired {};
+                legacy42SendFailures {}, legacy42Expired {}, legacy42CapsPatched {};
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -101,6 +101,7 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
         for (const auto &patch : BTLEAdv::kPatches)
             if ((!patch.scanningOnly || patchScanning) && (!patch.dupFilter || patchDuplicateFilter) &&
                 (!patch.localKeys || patchLocalKeys) && (!patch.irkList || patchIrkList) &&
+                (!patch.extConn || !patchLegacy42) &&
                 KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, patch.find, patch.size,
                                               patch.replace, patch.size)) {
                 if (patch.localKeys)
@@ -829,12 +830,14 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     if (held) {
         // Events shorter than 6 bytes can't be the one rewritten; they pass through untouched.
         if (bytesTransferred >= 6) {
-            uint8_t event[32] = {};
+            uint8_t event[80] = {};
             const size_t size = min(size_t(bytesTransferred), sizeof(event));
             buffer->readBytes(0, event, size);
             IOSimpleLockLock(lengthLock);
             size_t rewritten = size;
             bool legacy42Rewrote = false;
+            uint32_t legacy42CapsBit = 0;
+            uint32_t legacy42CapsNow = 0;
             bool irkRewrote = false;
             int irkAdd = -1, irkRes = -1;
             uint32_t irkRefused = 0, irkMissed = 0;
@@ -863,11 +866,19 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 irkRefused = irkQueue.refused;
                 irkMissed = irkQueue.missed;
             }
-            if (!legacy42Rewrote && !irkRewrote && delayed->lengthWrapped)
+            if (patchLegacy42 && !legacy42Rewrote && !irkRewrote) {
+                if (BTLEAdv::patchLegacy42Capabilities(event, size, &legacy42CapsBit)) {
+                    legacy42CapsPatched |= legacy42CapsBit;
+                    legacy42CapsNow = legacy42CapsPatched;
+                }
+            }
+            if (!legacy42Rewrote && !legacy42CapsBit && !irkRewrote && delayed->lengthWrapped)
                 rewritten = BTLEAdv::rewriteEvent(lengthState, event, size);
             IOSimpleLockUnlock(lengthLock);
             if (legacy42Rewrote)
                 noteHook("BTLEAdvLegacy42Rewritten", bumpCounter(legacy42Rewritten));
+            if (legacy42CapsBit)
+                noteHook("BTLEAdvLegacy42CapsPatched", legacy42CapsNow);
             if (irkRewrote) {
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
                 // Answers bluetoothd got that weren't success, and markers answered before their command's own
@@ -887,10 +898,10 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             // be claimed when every rewritten byte is really in the buffer: forwarding the original
             // size leaves stale feature bytes behind, which the stack parses as garbage events and
             // bluetoothd takes the parser desync as fatal (reason 607).
-            if (legacy42Rewrote || irkRewrote || rewritten != size) {
+            if (legacy42Rewrote || legacy42CapsBit != 0 || irkRewrote || rewritten != size) {
                 if (buffer->writeBytes(0, event, rewritten) == rewritten) {
                     bytesTransferred = uint32_t(rewritten);
-                    if (!legacy42Rewrote && !irkRewrote)
+                    if (!legacy42Rewrote && !legacy42CapsBit && !irkRewrote)
                         noteHook("BTLEAdvLengthRewrites", bumpCounter(lengthRewrites));
                 } else {
                     noteHook("BTLEAdvLengthFailures", bumpCounter(lengthFailures));

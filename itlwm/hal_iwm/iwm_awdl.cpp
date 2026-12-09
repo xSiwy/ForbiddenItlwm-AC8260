@@ -58,8 +58,9 @@ iwm_awdl_init_flags(struct iwm_softc *sc)
 
     int reqChan = 0;
     (void)PE_parse_boot_argn("iwmawdlch", &reqChan, sizeof(reqChan));
+    sc->sc_awdl.req_channel = (reqChan > 0 && reqChan < 256) ? static_cast<uint8_t>(reqChan) : 0;
     sc->sc_awdl.channel = ItlIwmAC8260::selectAwdlChannel(
-        reqChan > 0 && reqChan < 256 ? static_cast<uint8_t>(reqChan) : 0,
+        sc->sc_awdl.req_channel,
         sc->sc_nvm.sku_cap_band_52GHz_enable != 0);
 
     int reqDur = 0;
@@ -78,18 +79,21 @@ void ItlIwm::
 iwm_awdl_publish_diag(struct iwm_softc *sc)
 {
     const struct iwm_awdl_state &a = sc->sc_awdl;
-    char buf[160];
+    const uint8_t qid = iwmAwdlTxQueueId(sc);
+    const int queued = (qid < nitems(sc->txq)) ? sc->txq[qid].queued : -1;
+    char buf[192];
     snprintf(buf, sizeof(buf),
-             "%s ch=%u mac=%u bind=%u sta=%u txq=%u te=%u/%u err=%u rxA=%u rxD=%u tx=%u/%u/%u",
+             "%s ch=%u mac=%u bind=%u sta=%u txq=%u addr=%u te=%u/%u err=%u rxA=%u rxD=%u tx=%u/%u/%u q=%d",
              a.enabled ? "on" : "off",
              static_cast<unsigned>(a.channel),
              a.mac_active ? 1U : 0U,
              a.binding_active ? 1U : 0U,
              a.sta_active ? 1U : 0U,
              a.txq_active ? 1U : 0U,
+             a.addr_applied ? 1U : 0U,
              a.te_starts, a.te_ends, a.te_errors,
              a.rx_action, a.rx_data,
-             a.tx_sent, a.tx_ok, a.tx_fail);
+             a.tx_sent, a.tx_ok, a.tx_fail, queued);
     IORegistryEntry::getRegistryRoot()->setProperty("ItlIwmAWDLState", buf);
 }
 
@@ -134,9 +138,44 @@ iwm_awdl_phy_ctxt_20mhz(struct iwm_softc *sc, struct iwm_phy_ctxt *ctxt,
 }
 
 int ItlIwm::
-iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
+iwm_awdl_send_mac_ctxt(struct iwm_softc *sc, uint32_t action)
 {
     struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_awdl_state &a = sc->sc_awdl;
+    struct iwm_mac_ctx_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
+    cmd.action = htole32(action);
+    cmd.mac_type = htole32(IWM_FW_MAC_TYPE_P2P_DEVICE);
+    cmd.tsf_id = htole32(IWM_TSF_ID_B);
+    IEEE80211_ADDR_COPY(cmd.node_addr, a.addr_known ? a.awdl_addr : ic->ic_myaddr);
+    IEEE80211_ADDR_COPY(cmd.bssid_addr, ItlIwmAC8260::kAwdlBssid);
+    cmd.cck_rates = htole32(a.channel <= 14 ? 0x0f : 0);
+    cmd.ofdm_rates = htole32(0x15);
+    cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT |
+                               IWM_MAC_FILTER_ACCEPT_GRP |
+                               IWM_MAC_FILTER_IN_PROMISC |
+                               IWM_MAC_FILTER_IN_BEACON);
+    static const uint8_t acFifo[IWM_AC_NUM] = {
+        IWM_TX_FIFO_BK, IWM_TX_FIFO_BE, IWM_TX_FIFO_VI, IWM_TX_FIFO_VO,
+    };
+    for (int i = 0; i < IWM_AC_NUM; i++) {
+        cmd.ac[i].cw_min = htole16(15);
+        cmd.ac[i].cw_max = htole16(1023);
+        cmd.ac[i].aifsn = 3;
+        cmd.ac[i].fifos_mask = (1 << acFifo[i]);
+        cmd.ac[i].edca_txop = htole16(0);
+    }
+    cmd.ac[IWM_AC_VO].fifos_mask |= (1 << IWM_TX_FIFO_MCAST);
+    cmd.qos_flags = htole32(IWM_MAC_QOS_FLG_UPDATE_EDCA);
+    cmd.p2p_dev.is_disc_extended = htole32(0);
+
+    return iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+}
+
+int ItlIwm::
+iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
+{
     struct iwm_awdl_state &a = sc->sc_awdl;
     int err;
 
@@ -155,35 +194,13 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
     }
 
     if (!a.mac_active) {
-        struct iwm_mac_ctx_cmd cmd;
-        memset(&cmd, 0, sizeof(cmd));
-        cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
-        cmd.action = htole32(IWM_FW_CTXT_ACTION_ADD);
-        cmd.mac_type = htole32(IWM_FW_MAC_TYPE_P2P_DEVICE);
-        cmd.tsf_id = htole32(IWM_TSF_ID_B);
-        IEEE80211_ADDR_COPY(cmd.node_addr, ic->ic_myaddr);
-        IEEE80211_ADDR_COPY(cmd.bssid_addr, ItlIwmAC8260::kAwdlBssid);
-        cmd.cck_rates = htole32(0x0f);
-        cmd.ofdm_rates = htole32(0xff);
-        cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT |
-                                   IWM_MAC_FILTER_ACCEPT_GRP |
-                                   IWM_MAC_FILTER_IN_PROMISC |
-                                   IWM_MAC_FILTER_IN_BEACON);
-        for (int i = 0; i < EDCA_NUM_AC; i++) {
-            cmd.ac[i].cw_min = htole16(15);
-            cmd.ac[i].cw_max = htole16(1023);
-            cmd.ac[i].aifsn = 3;
-            cmd.ac[i].fifos_mask = (1 << iwm_ac_to_tx_fifo[EDCA_AC_BE]);
-            cmd.ac[i].edca_txop = htole16(0);
-        }
-        cmd.p2p_dev.is_disc_extended = htole32(0);
-
-        err = iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+        err = iwm_awdl_send_mac_ctxt(sc, IWM_FW_CTXT_ACTION_ADD);
         if (err) {
             XYLog("%s: AWDL P2P_DEV MAC add failed (%d)\n", DEVNAME(sc), err);
             return err;
         }
         a.mac_active = true;
+        a.addr_applied = a.addr_known;
     }
 
     if (!a.binding_active) {
@@ -217,10 +234,12 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
             XYLog("%s: AWDL nic lock failed before txq %u\n", DEVNAME(sc), qid);
             return EIO;
         }
+        // Match P2P_DEVICE MAC AC_BE FIFO so firmware drains TXQ #2 during listen Time Events.
+        const int fifo = iwm_ac_to_tx_fifo[EDCA_AC_BE];
         if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT))
-            err = iwm_enable_txq(sc, IWM_AWDL_STA_ID, qid, IWM_TX_FIFO_MCAST, 0, IWM_MAX_TID_COUNT, 0);
+            err = iwm_enable_txq(sc, IWM_AWDL_STA_ID, qid, fifo, 0, IWM_MAX_TID_COUNT, 0);
         else
-            err = iwm_enable_ac_txq(sc, qid, IWM_TX_FIFO_MCAST);
+            err = iwm_enable_ac_txq(sc, qid, fifo);
         iwm_nic_unlock(sc);
         if (err) {
             XYLog("%s: AWDL enable txq %u failed (%d)\n", DEVNAME(sc), qid, err);
@@ -239,6 +258,8 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
         IEEE80211_ADDR_COPY(scmd.addr, etherbroadcastaddr);
         scmd.tfd_queue_msk = htole32(1U << qid);
         scmd.tid_disable_tx = htole16(0xffff);
+        scmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+        scmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
 
         uint32_t status = IWM_ADD_STA_SUCCESS;
         const size_t slen = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ?
@@ -417,7 +438,7 @@ iwm_awdl_tx_frame(struct iwm_softc *sc, mbuf_t m, uint8_t channel)
         return ENXIO;
     }
     struct iwm_tx_ring *ring = &sc->txq[qid];
-    if (!ring->desc || ring->data[ring->cur].m || ring->queued >= IWM_TX_RING_COUNT - 2) {
+    if (!ring->desc || ring->data[ring->cur].m || ring->queued >= 16) {
         mbuf_freem(m);
         return ENOBUFS;
     }
@@ -547,8 +568,17 @@ iwm_awdl_time_event_notif(struct iwm_softc *sc, uint32_t uid, uint32_t action)
 #if defined(ITL_AWDL_NATIVE)
         if (itlAWDLSyncOn) {
             mbuf_t syncPkt = NULL;
-            if (itlAWDLBuildSyncProbe(getController(), &syncPkt, iwmAwdlNowUS()) == kIOReturnSuccess && syncPkt)
+            if (itlAWDLBuildSyncProbe(getController(), &syncPkt, iwmAwdlNowUS()) == kIOReturnSuccess && syncPkt) {
+                if (mbuf_len(syncPkt) >= 16) {
+                    const uint8_t *sa = mtod(syncPkt, const uint8_t *) + 10;
+                    if (!a.addr_known || !ItlIwmAC8260::sameMac(a.awdl_addr, sa)) {
+                        IEEE80211_ADDR_COPY(a.awdl_addr, sa);
+                        a.addr_known = true;
+                        a.addr_applied = false;
+                    }
+                }
                 (void)iwm_awdl_tx_frame(sc, syncPkt, a.channel);
+            }
             for (int burst = 0; burst < 4; ++burst) {
                 mbuf_t dataPkt = NULL;
                 if (itlAWDLBuildTransmit(getController(), &dataPkt) != kIOReturnSuccess || !dataPkt)
@@ -661,6 +691,12 @@ iwm_awdl_tick(struct iwm_softc *sc)
         }
         if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             return;
+        if (!stepFailed && a.mac_active && a.addr_known && !a.addr_applied) {
+            if (iwm_awdl_send_mac_ctxt(sc, IWM_FW_CTXT_ACTION_MODIFY) == 0)
+                a.addr_applied = true;
+            if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
+                return;
+        }
         if (!stepFailed && a.mac_active && a.binding_active) {
             if (iwm_awdl_start_listen_te(sc, win.listenDurationTU) != 0)
                 stepFailed = true;
@@ -695,11 +731,16 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     if (!sc->sc_awdl.enabled)
         return;
 
+    // Re-evaluate channel after NVM has loaded (iwm_attach ran before sku_cap_band_52GHz_enable was populated).
+    sc->sc_awdl.channel = ItlIwmAC8260::selectAwdlChannel(
+        sc->sc_awdl.req_channel,
+        sc->sc_nvm.sku_cap_band_52GHz_enable != 0);
     sc->sc_awdl.mac_active = false;
     sc->sc_awdl.binding_active = false;
     sc->sc_awdl.sta_active = false;
     sc->sc_awdl.txq_active = false;
     sc->sc_awdl.te_active = false;
+    sc->sc_awdl.addr_applied = false;
     sc->sc_awdl.te_uid = 0;
     sc->sc_awdl.consec_errors = 0;
 

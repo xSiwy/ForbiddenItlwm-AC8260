@@ -16,9 +16,12 @@
 namespace BTLEAdv {
 
 enum : uint16_t {
-    kOpLegacy42Reset          = 0x0c03,
-    kOpLegacy42Marker         = 0x1009, // HCI_Read_BD_ADDR (returns 12-byte Command Complete)
-    kOpLegacyRandomAddr       = 0x2005,
+    kOpLegacy42Reset              = 0x0c03,
+    kOpLegacy42ReadLocalVersion   = 0x1001, // HCI_Read_Local_Version_Information (14-byte CC)
+    kOpLegacy42ReadLocalCmds      = 0x1002, // HCI_Read_Local_Supported_Commands (70-byte CC)
+    kOpLegacy42Marker             = 0x1009, // HCI_Read_BD_ADDR (returns 12-byte Command Complete)
+    kOpLegacy42LeReadLocalFeats   = 0x2003, // HCI_LE_Read_Local_Supported_Features (14-byte CC)
+    kOpLegacyRandomAddr           = 0x2005,
     kOpLegacyAdvParams        = 0x2006,
     kOpLegacyAdvData          = 0x2008,
     kOpLegacyScanRespData     = 0x2009,
@@ -613,6 +616,55 @@ inline size_t rewriteLegacy42Marker(Legacy42MarkerQueue &q, uint8_t *event, size
     if (matched)
         *matched = true;
     return size_t(6 + extraLen);
+}
+
+// Spoofs ONLY the BT 5.0 Extended Advertising capability bits on BT 4.2 controllers (e.g. Intel 8087:0A2B)
+// so bluetoothd issues 0x2035..0x203D into processLegacy42Command() while keeping legacy scan/connect:
+//   - 0x2003 (LE Read Local Supported Features): bit 12 (event[7] |= 0x10) = LE Extended Advertising
+//   - 0x1002 (Read Local Supported Commands): octet 36 bits 1..7 (0x2035..0x203B) & octet 37 bits 0..1 (0x203C..0x203D)
+//   - 0x1001 (Read Local Version Information): bump HCI/LMP version from 4.2 (0x08) to 5.0 (0x09)
+inline bool patchLegacy42Capabilities(uint8_t *event, size_t length, uint32_t *patchedBit = nullptr) {
+    if (patchedBit)
+        *patchedBit = 0;
+    if (!event || length < 14 || event[0] != 0x0e || event[1] < 12 || event[5] != 0x00)
+        return false;
+    const uint16_t op = uint16_t(event[3] | (event[4] << 8));
+    if (op == kOpLegacy42LeReadLocalFeats) {
+        if ((event[7] & 0x10) == 0) {
+            event[7] |= 0x10;
+            if (patchedBit)
+                *patchedBit = 1;
+            return true;
+        }
+        return false;
+    }
+    if (op == kOpLegacy42ReadLocalCmds) {
+        if (length < 44 || event[1] < 42)
+            return false;
+        const uint8_t prev36 = event[42];
+        const uint8_t prev37 = event[43];
+        event[42] |= 0xfe; // 0x2035..0x203B
+        event[43] |= 0x03; // 0x203C..0x203D
+        if (event[42] != prev36 || event[43] != prev37) {
+            if (patchedBit)
+                *patchedBit = 2;
+            return true;
+        }
+        return false;
+    }
+    if (op == kOpLegacy42ReadLocalVersion) {
+        if (event[6] < 0x09 || event[9] < 0x09) {
+            if (event[6] < 0x09)
+                event[6] = 0x09;
+            if (event[9] < 0x09)
+                event[9] = 0x09;
+            if (patchedBit)
+                *patchedBit = 4;
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 } // namespace BTLEAdv

@@ -521,8 +521,12 @@ struct iwm_awdl_state {
     bool sta_active;
     bool txq_active;
     bool te_active;
+    bool addr_known;
+    bool addr_applied;
     uint8_t channel;
+    uint8_t req_channel;
     uint8_t consec_errors;
+    uint8_t awdl_addr[6];
     uint16_t mac_id;
     uint16_t mac_color;
     uint16_t phy_id;

@@ -214,6 +214,36 @@ int main() {
         assert(q.count == 0);
     }
 
-    puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker: passed");
+    // 10. BT 4.2 capability spoofing (0x2003 LE Features bit 12, 0x1002 Supported Cmds 0x2035..0x203D, 0x1001 Version).
+    {
+        uint32_t bit = 0;
+        // 0x2003 LE Read Local Supported Features (BT 4.2 has bit 12 = 0)
+        uint8_t leFeat[14] = {0x0e, 12, 1, 0x03, 0x20, 0x00, 0x3f, 0x00, 0, 0, 0, 0, 0, 0};
+        assert(patchLegacy42Capabilities(leFeat, sizeof(leFeat), &bit) && bit == 1);
+        assert((leFeat[7] & 0x10) == 0x10 && (leFeat[7] & ~0x10) == 0);
+        // Second call is a no-op (already set)
+        assert(!patchLegacy42Capabilities(leFeat, sizeof(leFeat), &bit) && bit == 0);
+
+        // 0x1002 Read Local Supported Commands (70-byte CC; octets 36..37 are at event[42..43])
+        uint8_t cmds[70] = {};
+        cmds[0] = 0x0e; cmds[1] = 68; cmds[2] = 1; cmds[3] = 0x02; cmds[4] = 0x10; cmds[5] = 0x00;
+        assert(patchLegacy42Capabilities(cmds, sizeof(cmds), &bit) && bit == 2);
+        assert(cmds[42] == 0xfe && cmds[43] == 0x03);
+        assert(!patchLegacy42Capabilities(cmds, sizeof(cmds), &bit) && bit == 0);
+
+        // 0x1001 Read Local Version Information (BT 4.2 = 0x08 -> bumped to BT 5.0 = 0x09)
+        uint8_t ver[14] = {0x0e, 12, 1, 0x01, 0x10, 0x00, 0x08, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x01};
+        assert(patchLegacy42Capabilities(ver, sizeof(ver), &bit) && bit == 4);
+        assert(ver[6] == 0x09 && ver[9] == 0x09);
+        assert(!patchLegacy42Capabilities(ver, sizeof(ver), &bit) && bit == 0);
+
+        // Error status (0x01) or short 0x1002 buffer must not be modified.
+        uint8_t errFeat[14] = {0x0e, 12, 1, 0x03, 0x20, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0};
+        assert(!patchLegacy42Capabilities(errFeat, sizeof(errFeat), &bit) && errFeat[7] == 0);
+        uint8_t shortCmds[32] = {0x0e, 30, 1, 0x02, 0x10, 0x00};
+        assert(!patchLegacy42Capabilities(shortCmds, sizeof(shortCmds), &bit));
+    }
+
+    puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker, caps: passed");
     return 0;
 }

@@ -375,21 +375,22 @@ static_assert(sizeof(extendedConnectionFind1487) == sizeof(extendedConnectionRep
 // dupFilter ones are applied only with -btleadvnodupfilter (experimental), localKeys ones only with
 // -btleadvlocalkeys, irkList ones only with -btleadvirklist (both experimental).
 struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool dupFilter;
-               bool localKeys; bool irkList = false; };
+               bool localKeys; bool irkList = false; bool extConn = false; };
 #define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false, false}
+#define BTLEADV_EXTCONN(f, r) Patch{f, r, sizeof(f), false, false, false, false, true}
 #define BTLEADV_IRK(f, r) Patch{f, r, sizeof(f), false, false, false, true}
 static const Patch kPatches[] = {
     BTLEADV_PATCH(advertisingFind, advertisingReplace, false),
     BTLEADV_PATCH(randomAddressFind, randomAddressReplace, false),
-    BTLEADV_PATCH(extendedConnectionFind, extendedConnectionReplace, false),
+    BTLEADV_EXTCONN(extendedConnectionFind, extendedConnectionReplace),
     BTLEADV_PATCH(scanningFind, scanningReplace, true),
     Patch{dupFilterFind, dupFilterReplace, sizeof(dupFilterFind), true, true, false},   // every build set
 #if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA)
     BTLEADV_PATCH(advertisingFind2673, advertisingReplace2673, false),
     BTLEADV_PATCH(randomAddressFind2673, randomAddressReplace2673, false),
-    BTLEADV_PATCH(extendedConnectionFind2673, extendedConnectionReplace2673, false),
+    BTLEADV_EXTCONN(extendedConnectionFind2673, extendedConnectionReplace2673),
     BTLEADV_PATCH(scanningFind2673, scanningReplace2673, true),
-    BTLEADV_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672, false),
+    BTLEADV_EXTCONN(extendedConnectionFind2672, extendedConnectionReplace2672),
     Patch{localKeysFind, localKeysReplace, sizeof(localKeysFind), false, false, true},   // every Tahoe build
     BTLEADV_IRK(irkAddFind2671, irkAddReplace2671),
     BTLEADV_IRK(irkRemoveFind2671, irkRemoveReplace2671),
@@ -415,10 +416,10 @@ static const Patch kPatches[] = {
     BTLEADV_IRK(irkClearFind1573, irkClearReplace1573),
     BTLEADV_PATCH(advertisingFind157, advertisingReplace157, false),
     BTLEADV_PATCH(randomAddressFind157, randomAddressReplace157, false),
-    BTLEADV_PATCH(extendedConnectionFind157, extendedConnectionReplace157, false),
+    BTLEADV_EXTCONN(extendedConnectionFind157, extendedConnectionReplace157),
     BTLEADV_PATCH(scanningFind157, scanningReplace157, true),
     BTLEADV_PATCH(randomAddressFind1573, randomAddressReplace1573, false),
-    BTLEADV_PATCH(extendedConnectionFind1573, extendedConnectionReplace1573, false),
+    BTLEADV_EXTCONN(extendedConnectionFind1573, extendedConnectionReplace1573),
 #else
     BTLEADV_IRK(irkVscPort0Find, irkVscPort0Replace),
     BTLEADV_IRK(irkVscPort1Find, irkVscPort1Replace),
@@ -430,8 +431,10 @@ static const Patch kPatches[] = {
     BTLEADV_IRK(irkRemoveFind1487, irkRemoveReplace1487),
     BTLEADV_IRK(irkClearFind1487, irkClearReplace1487),
     BTLEADV_PATCH(randomAddressFind1487, randomAddressReplace1487, false),
-    BTLEADV_PATCH(extendedConnectionFind1487, extendedConnectionReplace1487, false),
+    BTLEADV_EXTCONN(extendedConnectionFind1487, extendedConnectionReplace1487),
 #endif
 };
 #undef BTLEADV_PATCH
+#undef BTLEADV_EXTCONN
+#undef BTLEADV_IRK
 }

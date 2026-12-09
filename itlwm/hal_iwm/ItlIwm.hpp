@@ -457,6 +457,7 @@ public:
     bool   iwm_awdl_rx_observe(struct iwm_softc *, mbuf_t, int, int);
     void   iwm_awdl_time_event_notif(struct iwm_softc *, uint32_t, uint32_t);
     int    iwm_awdl_setup_context(struct iwm_softc *, uint8_t);
+    int    iwm_awdl_send_mac_ctxt(struct iwm_softc *, uint32_t);
     void   iwm_awdl_teardown_context(struct iwm_softc *);
     int    iwm_awdl_phy_ctxt_20mhz(struct iwm_softc *, struct iwm_phy_ctxt *, uint8_t, uint32_t);
     int    iwm_awdl_start_listen_te(struct iwm_softc *, uint32_t);
