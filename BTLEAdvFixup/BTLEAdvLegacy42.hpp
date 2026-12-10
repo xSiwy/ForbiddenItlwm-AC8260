@@ -85,9 +85,9 @@ inline uint8_t fitLegacyAdData(const uint8_t *src, size_t srcLen, uint8_t *dst31
 }
 
 // Priority score for choosing which virtual extended advertising set gets the single BT 4.2
-// hardware advertiser: AirDrop (Apple 0x004C, Continuity type 0x05) > other Apple Continuity >
-// any non-empty payload > empty enabled set.
-inline uint8_t scoreLegacyAdPayload(const uint8_t *data, uint8_t len) {
+// hardware advertiser: AirDrop (0x05) = 4 > Nearby Action (0x0F) = 3 > other Apple Continuity
+// (e.g. Nearby Info 0x10) = 2 > any non-empty payload = 1 > empty enabled set = 0.
+inline uint8_t scoreLegacyAdPayload(const uint8_t *data, uint8_t len, uint32_t *appleSubTypesOut = nullptr) {
     if (!data || len == 0)
         return 0;
     uint8_t best = 1;
@@ -104,8 +104,12 @@ inline uint8_t scoreLegacyAdPayload(const uint8_t *data, uint8_t len) {
             for (size_t sub = pos + 4; sub + 2 <= elemEnd;) {
                 const uint8_t subType = data[sub];
                 const uint8_t subLen = data[sub + 1];
+                if (appleSubTypesOut && subType < 32)
+                    *appleSubTypesOut |= (1U << subType);
                 if (subType == 0x05) // Apple Continuity AirDrop TLV
-                    return 3;
+                    best = 4;
+                else if (subType == 0x0f && best < 3) // Apple Continuity Nearby Action TLV
+                    best = 3;
                 if (sub + 2 + subLen > elemEnd)
                     break;
                 sub += 2 + subLen;
@@ -187,27 +191,33 @@ struct Legacy42Batch {
 };
 
 struct Legacy42State {
-    static constexpr uint8_t kMaxSets = 16;
+    static constexpr uint8_t kMaxSets = 32;
     static constexpr uint8_t kReportedSets = 4;
     Legacy42Set sets[kMaxSets];
     uint8_t generalRandomAddr[6];
     bool hasGeneralRandomAddr;
     bool legacyAdvertising;
     int8_t activeHandle; // -1 if none
-    uint8_t lastAdvertisedScore; // 0=empty, 1=generic, 2=Apple Continuity, 3=AirDrop 0x05
+    uint8_t lastAdvertisedScore; // 0=empty, 1=generic, 2=Apple Continuity, 3=NearbyAction 0x0F, 4=AirDrop 0x05
     uint32_t orderCounter;
     uint32_t translatedCount;
     uint32_t advertisedCount;
+    uint32_t airDropAdvCount;
+    uint32_t appleSubTypesMask;
     uint32_t truncatedCount;
 
     void reset() {
         const uint32_t t = translatedCount;
         const uint32_t a = advertisedCount;
+        const uint32_t ad = airDropAdvCount;
+        const uint32_t st = appleSubTypesMask;
         const uint32_t tr = truncatedCount;
         memset(this, 0, sizeof(*this));
         activeHandle = -1;
         translatedCount = t;
         advertisedCount = a;
+        airDropAdvCount = ad;
+        appleSubTypesMask = st;
         truncatedCount = tr;
     }
 };
@@ -345,6 +355,8 @@ inline void syncActiveLegacyAdvertiser(Legacy42State &s, Legacy42Batch &out, boo
     s.activeHandle = target;
     s.lastAdvertisedScore = scoreLegacyAdPayload(set.advData, set.advDataLen);
     ++s.advertisedCount;
+    if (s.lastAdvertisedScore == 4)
+        ++s.airDropAdvCount;
 }
 
 // Processes one outgoing HCI command. If intercepted is true, the caller must send out.cmds[0..cmdCount-1]
@@ -462,11 +474,14 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
                     ++s.truncatedCount;
                 set.advDataLen = fitLegacyAdData(p + 4, dataLen, set.advData);
                 set.hasAdvData = true;
+                (void)scoreLegacyAdPayload(set.advData, set.advDataLen, &s.appleSubTypesMask);
                 if (set.enabled) {
                     const bool wasActive = s.legacyAdvertising && s.activeHandle == int8_t(h);
                     syncActiveLegacyAdvertiser(s, out, false);
                     if (wasActive && s.legacyAdvertising && s.activeHandle == int8_t(h)) {
                         s.lastAdvertisedScore = scoreLegacyAdPayload(set.advData, set.advDataLen);
+                        if (s.lastAdvertisedScore == 4)
+                            ++s.airDropAdvCount;
                         emitLegacyAdvData(out, set);
                     }
                 }

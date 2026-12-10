@@ -96,7 +96,9 @@ int main() {
         assert(cmdOp(be.cmds[2]) == kOpLegacyAdvData && be.cmds[2].bytes[3] == 28 &&
                !memcmp(be.cmds[2].bytes + 4, airdropAd, 28));
         assert(cmdOp(be.cmds[3]) == kOpLegacyAdvEnable && be.cmds[3].bytes[3] == 0x01);
-        assert(s.legacyAdvertising && s.activeHandle == 1 && s.advertisedCount == 1 && s.lastAdvertisedScore == 3);
+        assert(s.legacyAdvertising && s.activeHandle == 1 && s.advertisedCount == 1 &&
+               s.lastAdvertisedScore == 4 && s.airDropAdvCount == 1 &&
+               (s.appleSubTypesMask & (1U << 5)) != 0);
     }
 
     // 4. Priority selection: enable a generic non-Apple set on handle 2 -> AirDrop handle 1 MUST stay active
@@ -251,7 +253,14 @@ int main() {
     {
         // Compound Apple Continuity: Nearby Info (0x10, len 2) followed by AirDrop (0x05, len 2) inside one 0xFF block.
         const uint8_t compound[] = {11, 0xff, 0x4c, 0x00, 0x10, 0x02, 0x01, 0x00, 0x05, 0x02, 0xaa, 0xbb};
-        assert(scoreLegacyAdPayload(compound, sizeof(compound)) == 3);
+        uint32_t mask = 0;
+        assert(scoreLegacyAdPayload(compound, sizeof(compound), &mask) == 4 &&
+               mask == ((1U << 0x10) | (1U << 0x05)));
+        // Nearby Action (0x0F) outranks idle Nearby Info (0x10) so active prompts stay prioritized.
+        const uint8_t nearbyAction[] = {7, 0xff, 0x4c, 0x00, 0x0f, 0x02, 0x01, 0x00};
+        mask = 0;
+        assert(scoreLegacyAdPayload(nearbyAction, sizeof(nearbyAction), &mask) == 3 &&
+               mask == (1U << 0x0f));
 
         // Connectable ADV_IND (0x0013) keeps 0x0030 without clamping to 0x00A0.
         Legacy42State cs;

@@ -521,6 +521,8 @@ struct iwm_awdl_state {
     bool listener_active;
     bool binding_active;
     bool sta_active;
+    bool sta_mimo2;
+    bool ht_disabled;
     bool quota_wanted;
     bool quota_active;
     bool quota_failed;
@@ -559,8 +561,11 @@ struct iwm_awdl_state {
     uint32_t duration_override_tu;
     uint64_t te_started_us;
     uint64_t last_te_end_us;
+    uint64_t last_data_us;
     uint64_t last_peer_us;
     uint64_t last_sync_tx_us;
+    uint64_t last_tpl_us;
+    uint8_t tx_is_udata[IWM_TX_RING_COUNT];
     uint8_t rx_data_buf[2052];
 };
 

@@ -1353,6 +1353,7 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
     struct iwm_tx_ring *ring = &sc->txq[qid];
     u8 skb_freed = 0;
     u8 lq_color;
+    bool awdlCompleted = false;
     
     if (!iwm_txq_advance_valid(ring, idx))
         return;
@@ -1363,16 +1364,19 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
         bool flushed = false;
         if (txd->m != NULL) {
             skb_freed++;
-            const bool acked = (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_SUCCESS ||
+            const bool isLast = ((ring->tail + 1) % IWM_TX_RING_COUNT) == idx;
+            const bool acked = !isLast ||
+                               (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_SUCCESS ||
                                (status & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_DIRECT_DONE;
             if (sc->sc_awdl.enabled &&
                 (qid == IWM_DQA_P2P_DEVICE_QUEUE || qid == IWM_AUX_QUEUE) &&
                 txd->in == NULL) {
-                iwm_awdl_tx_complete(sc, acked);
+                iwm_awdl_tx_complete(sc, acked, ring->tail, isLast);
                 iwm_reset_sched(sc, ring->qid, ring->tail, IWM_AWDL_STA_ID);
                 iwm_txd_done(sc, txd);
                 ring->queued--;
                 ring->tail = (ring->tail + 1) % IWM_TX_RING_COUNT;
+                awdlCompleted = true;
                 continue;
             }
 
@@ -1449,6 +1453,8 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
         }
         ring->tail = (ring->tail + 1) % IWM_TX_RING_COUNT;
     }
+    if (awdlCompleted)
+        iwm_awdl_on_tx_done(sc);
 }
 
 void ItlIwm::

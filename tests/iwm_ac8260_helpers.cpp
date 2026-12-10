@@ -97,11 +97,26 @@ int main()
 
         const AwdlCoexWindow idle = computeAwdlWindow(false, 0);
         const AwdlCoexWindow assoc = computeAwdlWindow(true, 0);
+        const AwdlCoexWindow active = computeAwdlWindow(true, 0, true);
         assert(idle.listenDurationTU == 48 && idle.tickIntervalMs == 80);
         assert(assoc.listenDurationTU == 32 && assoc.tickIntervalMs == 120);
-        assert(computeAwdlWindow(true, 60).listenDurationTU == 60);
+        assert(active.listenDurationTU == 64 && active.tickIntervalMs == 40);
+        assert(computeAwdlWindow(true, 60, true).listenDurationTU == 60);
         assert(computeAwdlWindow(true, 5).listenDurationTU == 32);
         assert(computeAwdlWindow(true, 500).listenDurationTU == 32);
+
+        // Adaptive unicast data rate_n_flags encoding (12..54M OFDM, 65M HT SISO, 78..130M HT MIMO2).
+        assert(awdlRateNFlagsForStep(0, 0x3, true, true) == (5U | (1U << 14)));          // 12M Ant A
+        assert(awdlRateNFlagsForStep(1, 0x3, true, true) == (9U | (1U << 14)));          // 24M Ant A
+        assert(awdlRateNFlagsForStep(2, 0x2, true, true) == (11U | (2U << 14)));         // 36M Ant B
+        assert(awdlRateNFlagsForStep(3, 0x3, true, true) == (3U | (1U << 14)));          // 54M Ant A
+        assert(awdlRateNFlagsForStep(4, 0x3, true, true) == ((1U << 8) | 7U | (1U << 14)));   // HT MCS7 65M
+        assert(awdlRateNFlagsForStep(5, 0x3, true, true) == ((1U << 8) | 12U | (0x3U << 14))); // HT MCS12 78M 2x2
+        assert(awdlRateNFlagsForStep(8, 0x3, true, true) == ((1U << 8) | 15U | (0x3U << 14))); // HT MCS15 130M 2x2
+        // HT disabled caps at 54M OFDM; SISO or single-antenna caps HT at MCS7 (65M).
+        assert(awdlRateNFlagsForStep(8, 0x3, false, true) == (3U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(8, 0x3, true, false) == ((1U << 8) | 7U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(8, 0x1, true, true) == ((1U << 8) | 7U | (1U << 14)));
 
         // Phase-locked AW tick alignment.
         const AwdlAlignedTick noPeer = computeAlignedTick(false, false, 50000, 20000, 80, 120);

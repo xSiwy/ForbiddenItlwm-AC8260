@@ -159,17 +159,53 @@ struct AwdlCoexWindow {
     uint32_t tickIntervalMs;
 };
 
+// Encodes Intel 8000-series (hal_iwm) rate_n_flags for unicast AWDL Data frames following
+// ItlAWDL::DataRateState steps (0..3: legacy OFDM 12/24/36/54 Mbps; 4: HT20 MCS 7 65 Mbps;
+// 5..8: HT20 2x2 MIMO MCS 12..15 78/104/117/130 Mbps). Keeps Action/Sync/Multicast at 6 Mbps.
+inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
+                                      bool allowHt, bool allowMimo2)
+{
+    uint32_t singleAnt = 1U;
+    if (validTxAntMask & 1U)
+        singleAnt = 1U;
+    else if (validTxAntMask & 2U)
+        singleAnt = 2U;
+    else if (validTxAntMask & 4U)
+        singleAnt = 4U;
+
+    const bool hasDualAnt = (validTxAntMask & 0x3U) == 0x3U;
+    if (!allowHt && step > 3U)
+        step = 3U;
+    if (step > 8U)
+        step = 8U;
+
+    // Legacy OFDM PLCP codes from itlwm/hal_iwm/rs.h (12M=5, 24M=9, 36M=11, 54M=3).
+    static const uint32_t kOfdmPlcp[4] = {5U, 9U, 11U, 3U};
+    if (step <= 3U)
+        return kOfdmPlcp[step] | (singleAnt << 14);
+
+    // HT 20 MHz (RATE_MCS_HT_MSK = 1 << 8, RATE_MCS_CHAN_WIDTH_20 = 0).
+    if (step == 4U || !allowMimo2 || !hasDualAnt)
+        return (1U << 8) | 7U | (singleAnt << 14); // HT SISO MCS 7 (65 Mbps)
+
+    const uint32_t mcs = step + 7U; // steps 5..8 -> HT MIMO2 MCS 12..15 (78..130 Mbps)
+    return (1U << 8) | mcs | (0x3U << 14);
+}
+
 // Conservative time-sharing budget so 2.4/5 GHz STA throughput stays responsive while P2P_DEV
-// time-events listen on the AWDL social channel.
-inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDurationTU)
+// time-events listen on the AWDL social channel; widens to 64 TU during active file transfer.
+inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDurationTU,
+                                        bool dataActive = false)
 {
     AwdlCoexWindow w {};
     if (overrideDurationTU >= 16 && overrideDurationTU <= 100) {
         w.listenDurationTU = overrideDurationTU;
+    } else if (dataActive) {
+        w.listenDurationTU = 64;
     } else {
         w.listenDurationTU = staAssociated ? 32 : 48;
     }
-    w.tickIntervalMs = staAssociated ? 120 : 80;
+    w.tickIntervalMs = dataActive ? 40 : (staAssociated ? 120 : 80);
     return w;
 }
 

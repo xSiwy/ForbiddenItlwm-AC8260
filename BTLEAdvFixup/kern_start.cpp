@@ -62,7 +62,7 @@ static uint64_t legacy42MarkerSinceNs {};
 static uint32_t legacy42Translated {}, legacy42Advertised {}, legacy42Rewritten {},
                 legacy42SendFailures {}, legacy42Expired {}, legacy42CapsPatched {},
                 legacy42HciEnableOk {}, legacy42HciErrCount {}, legacy42NoDupScan {},
-                legacy42Score {};
+                legacy42Score {}, legacy42AirDropAdv {}, legacy42AppleTypes {};
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -608,6 +608,8 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         BTLEAdv::Legacy42Batch legacyBatch {};
         uint32_t advCount = 0;
         uint32_t advScore = 0;
+        uint32_t airDropAdv = 0;
+        uint32_t appleTypes = 0;
         IOLockLock(hciLock);
         if (hciOwner != that) {
             hciState = BTLEAdv::State{};
@@ -629,6 +631,8 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         legacyBatch = BTLEAdv::processLegacy42Command(legacy42State, hci, hciLength);
         advCount = legacy42State.advertisedCount;
         advScore = legacy42State.lastAdvertisedScore;
+        airDropAdv = legacy42State.airDropAdvCount;
+        appleTypes = legacy42State.appleSubTypesMask;
         if (legacyBatch.intercepted && advLogOn)
             advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
         IOLockUnlock(hciLock);
@@ -640,6 +644,14 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             if (advScore != __atomic_load_n(&legacy42Score, __ATOMIC_RELAXED)) {
                 __atomic_store_n(&legacy42Score, advScore, __ATOMIC_RELAXED);
                 noteHook("BTLEAdvLegacy42Score", advScore);
+            }
+            if (airDropAdv != __atomic_load_n(&legacy42AirDropAdv, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&legacy42AirDropAdv, airDropAdv, __ATOMIC_RELAXED);
+                noteHook("BTLEAdvLegacy42AirDropAdv", airDropAdv);
+            }
+            if (appleTypes != __atomic_load_n(&legacy42AppleTypes, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&legacy42AppleTypes, appleTypes, __ATOMIC_RELAXED);
+                noteHook("BTLEAdvLegacy42AppleTypes", appleTypes);
             }
             const IOReturn translated = sendLegacy42Translation(that, provider, request, length, completion,
                                                                 timeout, hciLength, legacyBatch);
