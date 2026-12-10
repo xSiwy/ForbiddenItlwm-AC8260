@@ -153,19 +153,51 @@ int main()
         assert(!isAwdlDataFrame(data, sizeof(data)));
     }
 
-    // 5. Management queue index selection (DQA vs legacy) & LISTENER quota mode + TX-stall gate.
+    // 5. Management queue index selection (DQA vs legacy), TE stuck watchdog, and reply TE kick.
     assert(mgmtTxQueueIndex(true, 5, 0) == 5);
     assert(mgmtTxQueueIndex(false, 5, 0) == 0);
-    assert(useListenerQuotaMode(true, true));
-    assert(!useListenerQuotaMode(true, true, true));
-    assert(!useListenerQuotaMode(true, false));
-    assert(!useListenerQuotaMode(false, true));
-    assert(!useListenerQuotaMode(false, false));
-    assert(isQuotaTxStalled(4, 0, 0, 4));
-    assert(!isQuotaTxStalled(3, 0, 0, 3));
-    assert(!isQuotaTxStalled(10, 1, 0, 4));
-    assert(!isQuotaTxStalled(10, 0, 1, 4));
 
-    puts("ItlIwmHelpers (AC 8260): MAC in-place, leave-BSS, AWDL coex, quota gate & classifiers: passed");
+    // TE stuck watchdog: 1.0 s default exceeds max_delay (512 ms) + max duration (102 ms).
+    assert(!isTeStuck(false, 100000ULL, 5000000ULL));
+    assert(!isTeStuck(true, 0ULL, 5000000ULL));
+    assert(!isTeStuck(true, 1000000ULL, 1500000ULL));
+    assert(!isTeStuck(true, 1000000ULL, 2000000ULL)); // exact boundary is not stuck
+    assert(isTeStuck(true, 1000000ULL, 2000001ULL));
+    assert(!isTeStuck(true, 2000000ULL, 1500000ULL)); // clock rollback guard
+
+    // Fast reply TE kick when peer frame arrives outside an active TE, with STA cooldown protection.
+    {
+        ReplyTeKickInput base = {true, false, false, false, true, true, false, false, 100000ULL, 0ULL, 0ULL};
+        assert(shouldKickReplyTe(base));
+
+        ReplyTeKickInput blocked = base;
+        blocked.fromPeer = false; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
+        blocked = base; blocked.teActive = true; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
+        blocked = base; blocked.tePending = true; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
+        blocked = base; blocked.kickPending = true; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
+        blocked = base; blocked.radioBusy = true; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
+
+        // Idle sync reply requires 48 ms STA cooldown after TE end and 14 ms sync spacing.
+        ReplyTeKickInput syncWait = base;
+        syncWait.lastTeEndUS = 100000ULL;
+        syncWait.nowUS = 140000ULL;
+        assert(!shouldKickReplyTe(syncWait));
+        syncWait.nowUS = 148000ULL;
+        assert(shouldKickReplyTe(syncWait));
+        syncWait.lastSyncTxUS = 140000ULL;
+        assert(!shouldKickReplyTe(syncWait));
+
+        // Queued AirDrop TX allows faster 16 ms STA cooldown and bypasses sync spacing.
+        ReplyTeKickInput txWait = base;
+        txWait.hasQueuedTx = true;
+        txWait.lastTeEndUS = 100000ULL;
+        txWait.lastSyncTxUS = 114000ULL;
+        txWait.nowUS = 115000ULL;
+        assert(!shouldKickReplyTe(txWait));
+        txWait.nowUS = 116000ULL;
+        assert(shouldKickReplyTe(txWait));
+    }
+
+    puts("ItlIwmHelpers (AC 8260): MAC in-place, leave-BSS, AWDL coex, TE watchdog/kick & classifiers: passed");
     return 0;
 }

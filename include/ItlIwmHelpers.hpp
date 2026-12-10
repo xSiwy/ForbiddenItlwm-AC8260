@@ -86,18 +86,42 @@ inline bool isAwdlCoexEnabled(bool optInFlag, bool iwmOffFlag, bool globalAwdlOf
     return optInFlag && !iwmOffFlag && !globalAwdlOffFlag && buildAllowed;
 }
 
-// Continuous 50/50 LISTENER quota mode is active when firmware accepted both PHY #1 in TIME_QUOTA
-// and IWM_AWDL_STA_ID on the LISTENER MAC (carrying awdl0's MAC address), mirroring ItlIwx,
-// and TXQ has not stalled on LISTENER.
-inline bool useListenerQuotaMode(bool quotaActive, bool staOnListener, bool txStalled = false)
+// Self-heals a wedged P2P_DEVICE Time Event if firmware drops or never delivers HOST_EVENT_END.
+// Default 1.0 s exceeds max_delay (500 TU ~= 512 ms) + max duration (100 TU ~= 102 ms).
+inline bool isTeStuck(bool teActive, uint64_t teStartedUS, uint64_t nowUS,
+                      uint64_t maxDurationUS = 1000000ULL)
 {
-    return quotaActive && staOnListener && !txStalled;
+    return teActive && teStartedUS > 0 && nowUS >= teStartedUS &&
+           (nowUS - teStartedUS) > maxDurationUS;
 }
 
-// Detects if LISTENER-owned TXQ accepted frames into DMA ring without any firmware TX completions.
-inline bool isQuotaTxStalled(uint32_t txSent, uint32_t txOk, uint32_t txFail, int queued)
+struct ReplyTeKickInput {
+    bool fromPeer;
+    bool teActive;
+    bool tePending;
+    bool kickPending;
+    bool macActive;
+    bool bindingActive;
+    bool radioBusy;
+    bool hasQueuedTx;
+    uint64_t nowUS;
+    uint64_t lastTeEndUS;
+    uint64_t lastSyncTxUS;
+};
+
+// Decides whether a peer frame received outside an active TE should schedule a 1 ms reply TE
+// while preserving STA airtime (16 ms cooldown when awdl0 has queued TX, 48 ms otherwise).
+inline bool shouldKickReplyTe(const ReplyTeKickInput &in)
 {
-    return txSent >= 4U && txOk == 0U && txFail == 0U && queued >= 4;
+    if (!in.fromPeer || in.teActive || in.tePending || in.kickPending ||
+        !in.macActive || !in.bindingActive || in.radioBusy)
+        return false;
+    const uint64_t cooldownUS = in.hasQueuedTx ? 16000ULL : 48000ULL;
+    if (in.lastTeEndUS > 0 && in.nowUS >= in.lastTeEndUS && (in.nowUS - in.lastTeEndUS) < cooldownUS)
+        return false;
+    if (in.hasQueuedTx)
+        return true;
+    return !in.lastSyncTxUS || in.nowUS < in.lastSyncTxUS || (in.nowUS - in.lastSyncTxUS) >= 14000ULL;
 }
 
 // Validates and chooses an AWDL social channel (6 on 2.4 GHz, 44 or 149 on 5 GHz).

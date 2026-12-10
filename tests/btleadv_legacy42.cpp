@@ -290,6 +290,9 @@ int main() {
 
         const uint8_t shortCmd[4] = {0x0c, 0x20, 0x02, 0x01};
         assert(!clearLegacyScanDupFilter(shortCmd, sizeof(shortCmd), out));
+
+        const uint8_t wrongOp[5] = {0x0b, 0x20, 0x02, 0x01, 0x01};
+        assert(!clearLegacyScanDupFilter(wrongOp, sizeof(wrongOp), out));
     }
 
     puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker, caps, nodup scan: passed");

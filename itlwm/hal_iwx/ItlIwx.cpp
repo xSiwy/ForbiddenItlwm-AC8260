@@ -9389,8 +9389,20 @@ void itlAWDLNoteExternalData(const uint8_t *peerMac, bool isRx, uint64_t nowUS)
             return;
         }
     }
-    const unsigned slot = awdlExtPeerCount < ItlAWDL::PeerCacheRequests::kPeers ?
-        awdlExtPeerCount++ : (ItlAWDL::PeerCacheRequests::kPeers - 1U);
+    unsigned slot = awdlExtPeerCount;
+    if (awdlExtPeerCount < ItlAWDL::PeerCacheRequests::kPeers) {
+        ++awdlExtPeerCount;
+    } else {
+        slot = 0;
+        uint64_t oldest = awdlExtPeers[0].rxUS > awdlExtPeers[0].txUS ? awdlExtPeers[0].rxUS : awdlExtPeers[0].txUS;
+        for (unsigned i = 1; i < ItlAWDL::PeerCacheRequests::kPeers; ++i) {
+            const uint64_t t = awdlExtPeers[i].rxUS > awdlExtPeers[i].txUS ? awdlExtPeers[i].rxUS : awdlExtPeers[i].txUS;
+            if (t < oldest) {
+                oldest = t;
+                slot = i;
+            }
+        }
+    }
     memcpy(awdlExtPeers[slot].addr, peerMac, 6);
     awdlExtPeers[slot].rxUS = isRx ? nowUS : 0;
     awdlExtPeers[slot].txUS = isRx ? 0 : nowUS;
