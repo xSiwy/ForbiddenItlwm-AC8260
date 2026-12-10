@@ -81,6 +81,15 @@ int main()
         assert(selectAwdlChannel(149, false) == 6);
         assert(selectAwdlChannel(36, true) == 149);
 
+        assert(awdlVht80CtrlPos(149) == 0x1);
+        assert(awdlVht80CtrlPos(44) == 0x4);
+        assert(awdlVht80CtrlPos(6) == -1);
+        assert(awdlVht80CtrlPos(0) == -1);
+        assert(awdlVht80BlockStart(149) == 149);
+        assert(awdlVht80BlockStart(44) == 36);
+        assert(awdlVht80BlockStart(6) == 0);
+        assert(awdlVht80BlockStart(165) == 0);
+
         const AwdlCoexWindow idle = computeAwdlWindow(false, 0);
         const AwdlCoexWindow assoc = computeAwdlWindow(true, 0);
         assert(idle.listenDurationTU == 48 && idle.tickIntervalMs == 80);

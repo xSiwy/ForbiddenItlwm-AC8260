@@ -6777,6 +6777,7 @@ static unsigned awdlFixedChannel = 6;
 static char awdlCountry[3] = "ZZ";
 static int awdlBtCoexRequest = -1;
 unsigned itlAWDLFixedChannel() { return awdlFixedChannel; }
+void itlAWDLSetFixedChannel(unsigned ch) { awdlFixedChannel = ch; }
 static bool awdlSyncProbe;
 static bool awdlSyncTrain;
 static bool awdlFastProbe;
@@ -6814,8 +6815,12 @@ static int awdlTx80PeerGeneration;
 static ItlAWDL::BaTxBulkState awdlTx80Bulk;
 static uint32_t awdlTx80Requested, awdlTx80Completed, awdlTx80Reported, awdlTx80Acked;
 static unsigned awdlTx80ConsecutiveMisses;
+static unsigned awdlExternalChannelClass;
+void itlAWDLSetChannelClass(unsigned cls) { awdlExternalChannelClass = cls; }
 unsigned itlAWDLChannelClass()
 {
+    if (awdlExternalChannelClass)
+        return awdlExternalChannelClass;
     // The listener beside Wi-Fi: 80 MHz is advertised only while its own context really is at 80 MHz on 149
     // and no move is pending.
     if (awdlCoexMultiActive && awdlCoexOwnWidth == 80 && !awdlCoexMovePending &&

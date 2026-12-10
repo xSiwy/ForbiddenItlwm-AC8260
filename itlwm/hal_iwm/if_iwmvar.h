@@ -523,10 +523,13 @@ struct iwm_awdl_state {
     bool te_active;
     bool addr_known;
     bool addr_applied;
+    bool phy_width_80;
+    bool peer_known;
     uint8_t channel;
     uint8_t req_channel;
     uint8_t consec_errors;
     uint8_t awdl_addr[6];
+    uint8_t last_peer_addr[6];
     uint16_t mac_id;
     uint16_t mac_color;
     uint16_t phy_id;
@@ -540,6 +543,8 @@ struct iwm_awdl_state {
     uint32_t tx_ok;
     uint32_t tx_fail;
     uint32_t duration_override_tu;
+    uint64_t last_peer_us;
+    uint8_t rx_data_buf[2052];
 };
 
 struct iwm_softc {

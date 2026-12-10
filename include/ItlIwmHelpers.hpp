@@ -96,6 +96,19 @@ inline uint8_t selectAwdlChannel(uint8_t requested, bool band5GHzSupported)
     return band5GHzSupported ? 149 : 6;
 }
 
+// VHT 80 MHz primary-channel position (matches IWM_PHY_VHT_CTRL_POS_*) for 5 GHz AWDL social
+// channels, or -1 when 80 MHz does not apply (e.g. 2.4 GHz channel 6).
+constexpr int awdlVht80CtrlPos(uint8_t channel)
+{
+    return channel == 149 ? 0x1 : (channel == 44 ? 0x4 : -1);
+}
+
+// First 20 MHz sub-channel of the 80 MHz block containing `channel`, or 0 if not an 80 MHz AWDL channel.
+constexpr uint8_t awdlVht80BlockStart(uint8_t channel)
+{
+    return channel == 149 ? 149 : (channel == 44 ? 36 : 0);
+}
+
 struct AwdlCoexWindow {
     uint32_t listenDurationTU;
     uint32_t tickIntervalMs;
