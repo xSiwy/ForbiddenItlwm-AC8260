@@ -54,13 +54,14 @@ static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
 // into BT 4.2 Legacy LE Advertising (0x2005/0x2006/0x2008/0x2009/0x200A) for Intel BT 4.2 controllers
 // such as 8087:0A2B (AC 8260). legacy42State is under hciLock; legacy42Queue is under lengthLock.
 static bool patchLegacy42 {};
+static bool keepLegacyDupFilter {};
 static BTLEAdv::Legacy42State legacy42State {};
 static BTLEAdv::Legacy42MarkerQueue legacy42Queue {};
 static IOLock *legacy42SendLock {};
 static uint64_t legacy42MarkerSinceNs {};
 static uint32_t legacy42Translated {}, legacy42Advertised {}, legacy42Rewritten {},
                 legacy42SendFailures {}, legacy42Expired {}, legacy42CapsPatched {},
-                legacy42HciEnableOk {}, legacy42HciErrCount {};
+                legacy42HciEnableOk {}, legacy42HciErrCount {}, legacy42NoDupScan {};
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -639,6 +640,17 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 publishAdvLog();
             return translated;
         }
+        // Clear hardware duplicate filtering on Legacy LE Set Scan Enable (0x200C) so Intel BT 4.2
+        // passes AirDrop (0x05) beacons after NearbyInfo (0x10) from the same iPad/iPhone RPA.
+        uint8_t noDupScan[5] = {};
+        if (!keepLegacyDupFilter && BTLEAdv::clearLegacyScanDupFilter(hci, hciLength, noDupScan)) {
+            PreparedMarker scanCmd {};
+            if (prepareMarker(noDupScan, sizeof(noDupScan), completion, scanCmd)) {
+                noteHook("BTLEAdvLegacy42NoDupScan", bumpCounter(legacy42NoDupScan));
+                return submitPreparedMarker(that, provider, request, sizeof(noDupScan), length,
+                                            completion, timeout, hciLength, scanCmd);
+            }
+        }
     }
     bool legacyScanAddress = false;
     unsigned remoteReads = 0;
@@ -1040,6 +1052,7 @@ PluginConfiguration ADDPR(config) {
             return;
         // Advertising alone, to compare with both.
         patchLegacy42 = checkKernelArgument("-btlelegacy42") && !checkKernelArgument("-btlelegacyoff");
+        keepLegacyDupFilter = checkKernelArgument("-btlelegacy42keepdup");
         // BT 4.2 controllers don't implement BT 5.0 Extended Scan (0x2041/0x2042); keep legacy scan unless overridden.
         patchScanning = !checkKernelArgument("-btlenoscan") &&
                         (!patchLegacy42 || checkKernelArgument("-btlelegacy42extscan"));

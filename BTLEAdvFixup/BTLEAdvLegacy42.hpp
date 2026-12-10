@@ -26,6 +26,7 @@ enum : uint16_t {
     kOpLegacyAdvData          = 0x2008,
     kOpLegacyScanRespData     = 0x2009,
     kOpLegacyAdvEnable        = 0x200a,
+    kOpLegacyScanEnable       = 0x200c, // HCI_LE_Set_Scan_Enable (enable, filter_duplicates)
     kOpExtSetRandomAddr       = 0x2035,
     kOpExtSetAdvParams        = 0x2036,
     kOpExtSetAdvData          = 0x2037,
@@ -705,6 +706,19 @@ inline bool legacy42HciCompletionCheck(const uint8_t *event, size_t length,
         return true;
     }
     return false;
+}
+
+// Intel BT 4.2 hardware duplicate filtering filters by MAC only (ignoring payload changes),
+// dropping AirDrop (0x05) beacons after NearbyInfo (0x10) from the same iPad/iPhone RPA.
+inline bool clearLegacyScanDupFilter(const uint8_t *hci, size_t len, uint8_t out5[5]) {
+    if (!hci || !out5 || len < 5)
+        return false;
+    const uint16_t op = uint16_t(hci[0] | (hci[1] << 8));
+    if (op != kOpLegacyScanEnable || hci[2] != 2 || hci[3] != 0x01 || hci[4] == 0x00)
+        return false;
+    memcpy(out5, hci, 5);
+    out5[4] = 0x00; // Filter_Duplicates = Disabled
+    return true;
 }
 
 } // namespace BTLEAdv

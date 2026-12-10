@@ -275,6 +275,23 @@ int main() {
         assert(!legacy42HciCompletionCheck(ccOther, sizeof(ccOther), &errCode, &enOk) && errCode == 0 && !enOk);
     }
 
-    puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker, caps: passed");
+    // 12. Legacy LE Set Scan Enable (0x200C) duplicate filter bypass for Intel BT 4.2.
+    {
+        uint8_t out[5] = {};
+        const uint8_t dupOn[5] = {0x0c, 0x20, 0x02, 0x01, 0x01};
+        assert(clearLegacyScanDupFilter(dupOn, sizeof(dupOn), out));
+        assert(out[0] == 0x0c && out[1] == 0x20 && out[2] == 0x02 && out[3] == 0x01 && out[4] == 0x00);
+
+        const uint8_t dupOff[5] = {0x0c, 0x20, 0x02, 0x01, 0x00};
+        assert(!clearLegacyScanDupFilter(dupOff, sizeof(dupOff), out));
+
+        const uint8_t scanOff[5] = {0x0c, 0x20, 0x02, 0x00, 0x01};
+        assert(!clearLegacyScanDupFilter(scanOff, sizeof(scanOff), out));
+
+        const uint8_t shortCmd[4] = {0x0c, 0x20, 0x02, 0x01};
+        assert(!clearLegacyScanDupFilter(shortCmd, sizeof(shortCmd), out));
+    }
+
+    puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker, caps, nodup scan: passed");
     return 0;
 }
