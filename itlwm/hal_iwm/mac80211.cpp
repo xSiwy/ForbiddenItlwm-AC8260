@@ -3096,6 +3096,16 @@ iwm_newstate_task(void *psc)
 {
     struct iwm_softc *sc = (struct iwm_softc *)psc;
     ItlIwm *that = container_of(sc, ItlIwm, com);
+#ifdef AIRPORT_VTD
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwm_newstate_task(arg0);
+                return kIOReturnSuccess;
+            }, psc);
+        return;
+    }
+#endif
     struct ieee80211com *ic = &sc->sc_ic;
     enum ieee80211_state nstate = sc->ns_nstate;
     enum ieee80211_state ostate = ic->ic_state;
@@ -3579,6 +3589,7 @@ iwm_init(struct _ifnet *ifp)
     int err, generation;
     
     //    rw_assert_wrlock(&sc->ioctl_rwl);
+    sc->sc_fw_err = false;
     sc->agg_tid_disable = 0xffff;
     sc->agg_queue_mask = 0;
     memset(sc->sc_tx_ba, 0, sizeof(sc->sc_tx_ba));
@@ -3738,20 +3749,41 @@ iwm_start(struct _ifnet *ifp)
 void ItlIwm::
 iwm_stop(struct _ifnet *ifp)
 {
+#ifdef AIRPORT_VTD
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                static_cast<ItlIwm *>(arg0)->iwm_stop(static_cast<struct _ifnet *>(arg1));
+                return kIOReturnSuccess;
+            }, this, ifp);
+        return;
+    }
+#endif
     XYLog("%s\n", __FUNCTION__);
     struct iwm_softc *sc = (struct iwm_softc*)ifp->if_softc;
     struct ieee80211com *ic = &sc->sc_ic;
-    struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
+    struct iwm_node *in;
     int i, s = splnet();
     
     //    rw_assert_wrlock(&sc->ioctl_rwl);
     
     // Stop any experimental AWDL coex context and politely deauthenticate from the AP
-    // before shutting down the firmware (#130).
+    // before shutting down the firmware (#130). Both may release the gate while waiting.
+    const int leaveGeneration = sc->sc_generation;
     iwm_awdl_on_stop(sc);
     iwm_leave_bss(sc);
+    if (ItlIwmAC8260::shouldSkipSupersededStop(leaveGeneration, sc->sc_generation, (ifp->if_flags & IFF_RUNNING) != 0)) {
+        splx(s);
+        return;
+    }
+    in = (struct iwm_node *)ic->ic_bss;
 
     sc->sc_flags |= IWM_FLAG_SHUTDOWN; /* Disallow new tasks. */
+    sc->sc_generation++;
+    wakeupOn(&sc->sc_fw);
+    wakeupOn(&sc->sc_uc);
+    wakeupOn(&sc->sc_init_complete);
+    wakeupOn(&ic->ic_state);
     
     /* Cancel scheduled tasks and let any stale tasks finish up. */
     task_del(systq, &sc->init_task);
@@ -3765,8 +3797,6 @@ iwm_stop(struct _ifnet *ifp)
     iwm_stop_device(sc);
     
     /* Reset soft state. */
-    
-    sc->sc_generation++;
     for (i = 0; i < nitems(sc->sc_cmd_resp_pkt); i++) {
         ::free(sc->sc_cmd_resp_pkt[i]);
         sc->sc_cmd_resp_pkt[i] = NULL;
@@ -3790,9 +3820,11 @@ iwm_stop(struct _ifnet *ifp)
     ifq_flush(&ifp->if_snd);
     ifq_clr_oactive(&ifp->if_snd);
     
-    in->in_phyctxt = NULL;
-    in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
-    IEEE80211_ADDR_COPY(in->in_macaddr, etheranyaddr);
+    if (in) {
+        in->in_phyctxt = NULL;
+        in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
+        IEEE80211_ADDR_COPY(in->in_macaddr, etheranyaddr);
+    }
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
     sc->sc_flags &= ~IWM_FLAG_MAC_ACTIVE;
@@ -3801,6 +3833,7 @@ iwm_stop(struct _ifnet *ifp)
     sc->sc_flags &= ~IWM_FLAG_TE_ACTIVE;
     sc->sc_flags &= ~IWM_FLAG_HW_ERR;
     sc->sc_flags &= ~IWM_FLAG_SHUTDOWN;
+    sc->sc_fw_err = false;
 
     sc->sc_rx_ba_sessions = 0;
     sc->ba_rx.start_tidmask = 0;
@@ -4290,6 +4323,7 @@ iwm_intr(OSObject *arg, IOInterruptEventSource* sender, int count)
 #endif
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
+        sc->sc_fw_err = true;
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0)
             task_add(systq, &sc->init_task);
         rv = 1;
@@ -4401,6 +4435,7 @@ iwm_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
 #endif
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
+        sc->sc_fw_err = true;
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0)
             task_add(systq, &sc->init_task);
         return 1;
@@ -5125,13 +5160,23 @@ iwm_mac_ctxt_task(void *arg)
 {
     struct iwm_softc *sc = (struct iwm_softc *)arg;
     ItlIwm *that = container_of(sc, ItlIwm, com);
+#ifdef AIRPORT_VTD
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwm_mac_ctxt_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+#endif
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
     int err, s = splnet();
     
-    if (sc->sc_flags & IWM_FLAG_SHUTDOWN ||
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
         ic->ic_state != IEEE80211_S_RUN ||
-        in->in_phyctxt == NULL) {
+        in == NULL || in->in_phyctxt == NULL) {
         //        refcnt_rele_wake(&sc->task_refs);
         splx(s);
         return;
@@ -5151,14 +5196,24 @@ void ItlIwm::
 iwm_chan_ctxt_task(void *arg)
 {
     struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+#ifdef AIRPORT_VTD
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwm_chan_ctxt_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+#endif
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
-    ItlIwm *that = container_of(sc, ItlIwm, com);
     int err, s = splnet();
     
-    if (sc->sc_flags & IWM_FLAG_SHUTDOWN ||
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
         ic->ic_state != IEEE80211_S_RUN ||
-        in->in_phyctxt == NULL) {
+        in == NULL || in->in_phyctxt == NULL) {
         //        refcnt_rele_wake(&sc->task_refs);
         splx(s);
         return;
@@ -5187,20 +5242,31 @@ iwm_ba_task(void *arg)
 {
     struct iwm_softc *sc = (struct iwm_softc *)arg;
     ItlIwm *that = container_of(sc, ItlIwm, com);
+#ifdef AIRPORT_VTD
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwm_ba_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+#endif
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = ic->ic_bss;
     int s = splnet();
+    const int generation = sc->sc_generation;
     int tid, err = 0;
     
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
-        ic->ic_state != IEEE80211_S_RUN) {
+        ic->ic_state != IEEE80211_S_RUN || ni == NULL) {
 //        refcnt_rele_wake(&sc->task_refs);
         splx(s);
         return;
     }
     
     for (tid = 0; tid < IWM_MAX_TID_COUNT; tid++) {
-        if (sc->sc_flags & IWM_FLAG_SHUTDOWN)
+        if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             break;
         if (sc->ba_rx.start_tidmask & (1 << tid)) {
             struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
@@ -5214,7 +5280,7 @@ iwm_ba_task(void *arg)
     }
     
     for (tid = 0; tid < IWM_MAX_TID_COUNT && !err; tid++) {
-        if (sc->sc_flags & IWM_FLAG_SHUTDOWN)
+        if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             break;
         struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
         int qid = IWM_FIRST_AGG_TX_QUEUE + tid;

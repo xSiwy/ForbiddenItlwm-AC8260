@@ -333,24 +333,26 @@ static bool iwmLeaving;
 void ItlIwm::
 leaveNetwork()
 {
-    IOWorkLoop *loop = getMainWorkLoop();
-    IOCommandGate *gate = getMainCommandGate();
-    if (!loop || !gate)
-        return;
-    if (!loop->inGate()) {
-        gate->runAction(
-            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
-                static_cast<ItlIwm *>(arg0)->leaveNetwork();
-                return kIOReturnSuccess;
-            }, this);
-        return;
-    }
     iwm_leave_bss(&com);
 }
 
 void ItlIwm::
 iwm_leave_bss(struct iwm_softc *sc)
 {
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return;
+    // commandSleep() panics (IOCommandGate.cpp:330) if entered off-gate (e.g. from iwm_init_task).
+    if (!loop->inGate()) {
+        gate->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                static_cast<ItlIwm *>(arg0)->iwm_leave_bss(static_cast<struct iwm_softc *>(arg1));
+                return kIOReturnSuccess;
+            }, this, sc);
+        return;
+    }
+
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = ic->ic_bss;
     struct _ifnet *ifp = IC2IFP(ic);
@@ -361,6 +363,8 @@ iwm_leave_bss(struct iwm_softc *sc)
     if (qid < 0 || qid >= static_cast<int>(nitems(sc->txq)))
         return;
 
+    const uint32_t effFlags = static_cast<uint32_t>(sc->sc_flags) |
+        (sc->sc_fw_err ? ItlIwmAC8260::kFlagHwErr : 0U);
     const ItlIwmAC8260::LeaveBssInput check = {
         iwmLeaving,
         ic->ic_opmode == IEEE80211_M_STA,
@@ -369,7 +373,7 @@ iwm_leave_bss(struct iwm_softc *sc)
         ni != NULL && ni->ni_port_valid != 0,
         (ifp->if_flags & IFF_RUNNING) != 0,
         (sc->sc_flags & IWM_FLAG_STA_ACTIVE) != 0,
-        static_cast<uint32_t>(sc->sc_flags),
+        effFlags,
         ni != NULL && (ni->ni_flags & IEEE80211_NODE_MFP) != 0,
         ni != NULL && (ni->ni_flags & IEEE80211_NODE_TXRXPROT) == IEEE80211_NODE_TXRXPROT,
         ni != NULL && ni->ni_pairwise_key.k_cipher == IEEE80211_CIPHER_CCMP,

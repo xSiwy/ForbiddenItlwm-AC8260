@@ -65,6 +65,11 @@ int main()
         LeaveBssInput noPort = ok;
         noPort.portValid = false;
         assert(!shouldSendLeaveDeauth(noPort));
+
+        // Superseded stop guard when a newer stop+init cycle already restarted the adapter.
+        assert(shouldSkipSupersededStop(3, 4, true));
+        assert(!shouldSkipSupersededStop(3, 4, false));
+        assert(!shouldSkipSupersededStop(3, 3, true));
     }
 
     // 3. AWDL coex opt-in, kill-switches, channel selection, and listen windows.

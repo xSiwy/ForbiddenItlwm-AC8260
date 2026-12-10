@@ -78,6 +78,13 @@ inline bool shouldProtectLeaveDeauth(const LeaveBssInput &in)
     return in.mfp && in.txRxProt && in.ccmp;
 }
 
+// If iwm_stop released the gate during teardown/deauth and a newer stop+init cycle already
+// brought the firmware back up (different generation and IFF_RUNNING set), skip this stale stop.
+inline bool shouldSkipSupersededStop(int beforeGen, int afterGen, bool stillRunning)
+{
+    return beforeGen != afterGen && stillRunning;
+}
+
 // AWDL coex helpers for ItlIwm (Intel AC 8260 / iwm-8000C-36.ucode).
 static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
 

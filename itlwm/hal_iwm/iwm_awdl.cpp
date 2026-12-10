@@ -287,7 +287,7 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
     struct iwm_awdl_state &a = sc->sc_awdl;
     int err;
 
-    if (!a.enabled || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
+    if (!a.enabled || sc->sc_fw_err || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
         return ENXIO;
 
     channel = ItlIwmAC8260::selectAwdlChannel(channel, sc->sc_nvm.sku_cap_band_52GHz_enable != 0);
@@ -439,7 +439,7 @@ iwm_awdl_sync_quota(struct iwm_softc *sc, bool want)
     auto isStaReady = [&]() -> struct iwm_node * {
         struct iwm_node *node = reinterpret_cast<struct iwm_node *>(ic->ic_bss);
         if (ic->ic_state != IEEE80211_S_RUN || !node || !node->in_phyctxt ||
-            !(sc->sc_flags & IWM_FLAG_BINDING_ACTIVE) ||
+            !(sc->sc_flags & IWM_FLAG_BINDING_ACTIVE) || sc->sc_fw_err ||
             (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
             return nullptr;
         return node;
@@ -506,14 +506,14 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     if (sc->sc_awdl_to)
         timeout_del(&sc->sc_awdl_to);
 
-    if (!(sc->sc_flags & (IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
+    if (!sc->sc_fw_err && !(sc->sc_flags & (IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
         const int gen = sc->sc_generation;
         iwm_awdl_stop_listen_te(sc);
         iwm_awdl_sync_quota(sc, false);
 #if defined(ITL_AWDL_NATIVE)
         (void)itlAWDLServiceTransmit(getController());
 #endif
-        if (gen == sc->sc_generation &&
+        if (gen == sc->sc_generation && !sc->sc_fw_err &&
             !(sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
             if (a.txq_active && isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) {
                 struct iwm_scd_txq_cfg_cmd qcmd;
@@ -676,7 +676,7 @@ iwm_awdl_tx_frame(struct iwm_softc *sc, mbuf_t m, uint8_t channel)
     }
 #endif
     struct iwm_awdl_state &a = sc->sc_awdl;
-    if (!a.enabled || !a.sta_active || !a.txq_active ||
+    if (!a.enabled || !a.sta_active || !a.txq_active || sc->sc_fw_err ||
         (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
         mbuf_freem(m);
         return ENXIO;
@@ -946,7 +946,7 @@ iwm_awdl_kick_reply_te(struct iwm_softc *sc, uint64_t nowUS)
     in.kickPending = a.reply_kick_pending;
     in.macActive = a.mac_active;
     in.bindingActive = a.binding_active;
-    in.radioBusy =
+    in.radioBusy = sc->sc_fw_err ||
         (sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN | IWM_FLAG_TE_ACTIVE |
                          IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)) != 0 ||
         ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC;
@@ -1116,7 +1116,7 @@ void ItlIwm::
 iwm_awdl_tick(struct iwm_softc *sc)
 {
     struct iwm_awdl_state &a = sc->sc_awdl;
-    if (!a.enabled || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
+    if (!a.enabled || sc->sc_fw_err || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
         return;
 
     struct ieee80211com *ic = &sc->sc_ic;
@@ -1214,6 +1214,16 @@ iwm_awdl_tick(struct iwm_softc *sc)
 void ItlIwm::
 iwm_awdl_on_hw_up(struct iwm_softc *sc)
 {
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (loop && gate && !loop->inGate()) {
+        gate->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                static_cast<ItlIwm *>(arg0)->iwm_awdl_on_hw_up(static_cast<struct iwm_softc *>(arg1));
+                return kIOReturnSuccess;
+            }, this, sc);
+        return;
+    }
     iwm_awdl_init_flags(sc);
     if (!sc->sc_awdl.enabled)
         return;
