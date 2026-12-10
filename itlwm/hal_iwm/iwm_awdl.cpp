@@ -209,7 +209,14 @@ iwm_awdl_send_mac_ctxt(struct iwm_softc *sc, uint32_t action)
     cmd.action = htole32(action);
     cmd.mac_type = htole32(IWM_FW_MAC_TYPE_P2P_DEVICE);
     cmd.tsf_id = htole32(IWM_TSF_ID_B);
-    IEEE80211_ADDR_COPY(cmd.node_addr, a.addr_known ? a.awdl_addr : ic->ic_myaddr);
+    if (a.addr_known) {
+        IEEE80211_ADDR_COPY(cmd.node_addr, a.awdl_addr);
+    } else {
+        // Use a locally administered placeholder before awdl0's address is known; never collide with STA MAC #0.
+        IEEE80211_ADDR_COPY(cmd.node_addr, ic->ic_myaddr);
+        cmd.node_addr[0] |= 0x02;
+        cmd.node_addr[5] ^= 0x5a;
+    }
     IEEE80211_ADDR_COPY(cmd.bssid_addr, ItlIwmAC8260::kAwdlBssid);
     cmd.cck_rates = htole32(a.channel <= 14 ? 0x0f : 0);
     cmd.ofdm_rates = htole32(0x15);
@@ -608,7 +615,7 @@ iwm_awdl_tx_frame(struct iwm_softc *sc, mbuf_t m, uint8_t channel)
     desc->tbs[0].lo = htole32(data->cmd_paddr);
     desc->tbs[0].hi_n_len = htole16(iwm_get_dma_hi_addr(data->cmd_paddr) | (kTb0Size << 4));
     desc->tbs[1].lo = htole32(data->cmd_paddr + kTb0Size);
-    desc->tbs[1].hi_n_len = htole16(iwm_get_dma_hi_addr(data->cmd_paddr) | (tb1Len << 4));
+    desc->tbs[1].hi_n_len = htole16(iwm_get_dma_hi_addr(data->cmd_paddr + kTb0Size) | (tb1Len << 4));
     for (int i = 0; i < nsegs; i++) {
         desc->tbs[i + 2].lo = htole32(segs[i].location);
         desc->tbs[i + 2].hi_n_len = htole16(iwm_get_dma_hi_addr(segs[i].location) | (segs[i].length << 4));
@@ -792,16 +799,16 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
         ItlAWDL::ActionFrame parsed;
         if (ItlAWDL::parseAction(bytes, frameLen, &parsed) == ItlAWDL::ParseResult::Valid) {
             if (fromPeer) {
+                ItlAWDL::PeerSyncInfo ps {};
+                const bool hasSync = ItlAWDL::peerSyncFromAction(bytes, frameLen, &ps);
+                if (hasSync)
+                    iwmAwdlPeerSched.note(ps, nowUS, sc->sc_awdl.channel);
                 ItlAWDL::ElectionView ev {};
                 if (ItlAWDL::electionFromAction(bytes, frameLen, &ev)) {
-                    ItlAWDL::PeerSyncInfo ps {};
-                    const bool hasSync = ItlAWDL::peerSyncFromAction(bytes, frameLen, &ps);
                     uint8_t peerVer = 0;
                     const int ver = ItlAWDL::electionVersionFromAction(bytes, frameLen, &peerVer) ?
                         static_cast<int>(peerVer) : -1;
                     iwmAwdlElection.note(sa, &ev, hasSync ? &ps : nullptr, nowUS, rssiDbm, chanidx > 14, ver);
-                    if (hasSync)
-                        iwmAwdlPeerSched.note(ps, nowUS, sc->sc_awdl.channel);
                 }
                 iwmAwdlPeerSched.notePeerFrame(nowUS, chanidx > 0 ? static_cast<uint8_t>(chanidx) : 0);
             }

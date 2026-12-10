@@ -59,7 +59,8 @@ static BTLEAdv::Legacy42MarkerQueue legacy42Queue {};
 static IOLock *legacy42SendLock {};
 static uint64_t legacy42MarkerSinceNs {};
 static uint32_t legacy42Translated {}, legacy42Advertised {}, legacy42Rewritten {},
-                legacy42SendFailures {}, legacy42Expired {}, legacy42CapsPatched {};
+                legacy42SendFailures {}, legacy42Expired {}, legacy42CapsPatched {},
+                legacy42HciEnableOk {}, legacy42HciErrCount {};
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -838,6 +839,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             bool legacy42Rewrote = false;
             uint32_t legacy42CapsBit = 0;
             uint32_t legacy42CapsNow = 0;
+            uint32_t legacy42HciErrNow = 0;
+            bool legacy42EnableOkNow = false;
             bool irkRewrote = false;
             int irkAdd = -1, irkRes = -1;
             uint32_t irkRefused = 0, irkMissed = 0;
@@ -870,6 +873,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 if (BTLEAdv::patchLegacy42Capabilities(event, size, &legacy42CapsBit)) {
                     legacy42CapsPatched |= legacy42CapsBit;
                     legacy42CapsNow = legacy42CapsPatched;
+                } else {
+                    (void)BTLEAdv::legacy42HciCompletionCheck(event, size, &legacy42HciErrNow, &legacy42EnableOkNow);
                 }
             }
             if (!legacy42Rewrote && !legacy42CapsBit && !irkRewrote && delayed->lengthWrapped)
@@ -879,6 +884,12 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 noteHook("BTLEAdvLegacy42Rewritten", bumpCounter(legacy42Rewritten));
             if (legacy42CapsBit)
                 noteHook("BTLEAdvLegacy42CapsPatched", legacy42CapsNow);
+            if (legacy42EnableOkNow)
+                noteHook("BTLEAdvLegacy42HciEnableOk", bumpCounter(legacy42HciEnableOk));
+            if (legacy42HciErrNow) {
+                noteHook("BTLEAdvLegacy42HciErrCount", bumpCounter(legacy42HciErrCount));
+                noteHook("BTLEAdvLegacy42HciLastErr", legacy42HciErrNow);
+            }
             if (irkRewrote) {
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
                 // Answers bluetoothd got that weren't success, and markers answered before their command's own

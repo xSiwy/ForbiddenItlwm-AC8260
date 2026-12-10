@@ -99,8 +99,16 @@ inline uint8_t scoreLegacyAdPayload(const uint8_t *data, uint8_t len) {
         if (fieldLen >= 3 && data[pos + 1] == 0xff && data[pos + 2] == 0x4c && data[pos + 3] == 0x00) {
             if (best < 2)
                 best = 2;
-            if (fieldLen >= 4 && data[pos + 4] == 0x05) // Apple Continuity AirDrop TLV
-                return 3;
+            const size_t elemEnd = pos + 1 + fieldLen;
+            for (size_t sub = pos + 4; sub + 2 <= elemEnd;) {
+                const uint8_t subType = data[sub];
+                const uint8_t subLen = data[sub + 1];
+                if (subType == 0x05) // Apple Continuity AirDrop TLV
+                    return 3;
+                if (sub + 2 + subLen > elemEnd)
+                    break;
+                sub += 2 + subLen;
+            }
         }
         pos += 1 + fieldLen;
     }
@@ -237,8 +245,10 @@ inline void emitLegacyParams(Legacy42Batch &out, const Legacy42Set &set, bool us
     uint16_t minInt = set.hasParams ? set.intervalMin : 0x00a0;
     uint16_t maxInt = set.hasParams ? set.intervalMax : 0x00a0;
     const uint8_t advType = mapExtPropsToLegacyAdvType(set.hasParams ? set.properties : 0);
-    // BT 4.2 Core Spec: ADV_NONCONN_IND (0x03) and ADV_SCAN_IND (0x02) require min >= 0x00A0 on some BT 4.0/4.2 chips,
-    // while BT 4.2 controllers accept >= 0x0020. Keep valid range max >= min.
+    // BT 4.2 Core Spec Vol 2 Part E §7.8.5: ADV_SCAN_IND (0x02) and ADV_NONCONN_IND (0x03)
+    // require Advertising_Interval_Min >= 0x00A0 (100 ms); shorter BT 5.0 intervals fail with 0x12.
+    if ((advType == 0x02 || advType == 0x03) && minInt < 0x00a0)
+        minInt = 0x00a0;
     if (maxInt < minInt)
         maxInt = minInt;
     cmd[3] = uint8_t(minInt & 0xff);
@@ -663,6 +673,36 @@ inline bool patchLegacy42Capabilities(uint8_t *event, size_t length, uint32_t *p
             return true;
         }
         return false;
+    }
+    return false;
+}
+
+// Observes controller Command Complete events for our translated BT 4.2 legacy advertising commands
+// (0x2005, 0x2006, 0x2008, 0x2009, 0x200A) so diagnostics confirm real hardware acceptance vs HCI errors.
+inline bool legacy42HciCompletionCheck(const uint8_t *event, size_t length,
+                                       uint32_t *errCodeOut = nullptr, bool *enableOkOut = nullptr) {
+    if (errCodeOut)
+        *errCodeOut = 0;
+    if (enableOkOut)
+        *enableOkOut = false;
+    if (!event || length < 6 || event[0] != 0x0e || event[1] < 4)
+        return false;
+    const uint16_t op = uint16_t(event[3] | (event[4] << 8));
+    const bool isLegacyAdvOp = (op == kOpLegacyRandomAddr || op == kOpLegacyAdvParams ||
+                                op == kOpLegacyAdvData || op == kOpLegacyScanRespData ||
+                                op == kOpLegacyAdvEnable);
+    if (!isLegacyAdvOp)
+        return false;
+    const uint8_t status = event[5];
+    if (status != 0x00) {
+        if (errCodeOut)
+            *errCodeOut = (uint32_t(op) << 8) | status;
+        return true;
+    }
+    if (op == kOpLegacyAdvEnable) {
+        if (enableOkOut)
+            *enableOkOut = true;
+        return true;
     }
     return false;
 }

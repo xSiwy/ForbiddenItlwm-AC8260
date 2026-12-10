@@ -90,6 +90,9 @@ int main() {
         assert(be.intercepted && be.replyStatus == 0x00 && be.cmdCount == 4);
         assert(cmdOp(be.cmds[0]) == kOpLegacyRandomAddr && !memcmp(be.cmds[0].bytes + 3, randAddr + 4, 6));
         assert(cmdOp(be.cmds[1]) == kOpLegacyAdvParams && be.cmds[1].bytes[7] == 0x03 && be.cmds[1].bytes[8] == 0x01);
+        // BT 4.2 requires min >= 0x00A0 (100 ms) for ADV_NONCONN_IND (0x03).
+        assert(be.cmds[1].bytes[3] == 0xa0 && be.cmds[1].bytes[4] == 0x00 &&
+               be.cmds[1].bytes[5] == 0xa0 && be.cmds[1].bytes[6] == 0x00);
         assert(cmdOp(be.cmds[2]) == kOpLegacyAdvData && be.cmds[2].bytes[3] == 28 &&
                !memcmp(be.cmds[2].bytes + 4, airdropAd, 28));
         assert(cmdOp(be.cmds[3]) == kOpLegacyAdvEnable && be.cmds[3].bytes[3] == 0x01);
@@ -242,6 +245,34 @@ int main() {
         assert(!patchLegacy42Capabilities(errFeat, sizeof(errFeat), &bit) && errFeat[7] == 0);
         uint8_t shortCmds[32] = {0x0e, 30, 1, 0x02, 0x10, 0x00};
         assert(!patchLegacy42Capabilities(shortCmds, sizeof(shortCmds), &bit));
+    }
+
+    // 11. Compound Apple Continuity AirDrop scoring, connectable ADV_IND interval preservation, and HCI status monitor.
+    {
+        // Compound Apple Continuity: Nearby Info (0x10, len 2) followed by AirDrop (0x05, len 2) inside one 0xFF block.
+        const uint8_t compound[] = {11, 0xff, 0x4c, 0x00, 0x10, 0x02, 0x01, 0x00, 0x05, 0x02, 0xaa, 0xbb};
+        assert(scoreLegacyAdPayload(compound, sizeof(compound)) == 3);
+
+        // Connectable ADV_IND (0x0013) keeps 0x0030 without clamping to 0x00A0.
+        Legacy42State cs;
+        initLegacy42State(cs);
+        uint8_t cparams[3 + 25] = {0x36, 0x20, 25};
+        cparams[3] = 0; cparams[4] = 0x13; cparams[6] = 0x30; cparams[9] = 0x40; cparams[12] = 0x07; cparams[13] = 0x00;
+        assert(processLegacy42Command(cs, cparams, sizeof(cparams)).intercepted);
+        const uint8_t cen[3 + 6] = {0x39, 0x20, 6, 0x01, 0x01, 0, 0, 0, 0};
+        Legacy42Batch cb = processLegacy42Command(cs, cen, sizeof(cen));
+        assert(cb.intercepted && cb.cmdCount == 2 && cmdOp(cb.cmds[0]) == kOpLegacyAdvParams);
+        assert(cb.cmds[0].bytes[7] == 0x00 && cb.cmds[0].bytes[3] == 0x30 && cb.cmds[0].bytes[5] == 0x40);
+
+        // HCI status checker: catches 0x2006 error 0x12 and 0x200A success 0x00; ignores unrelated opcodes.
+        uint32_t errCode = 0;
+        bool enOk = false;
+        const uint8_t ccErr[6] = {0x0e, 4, 1, 0x06, 0x20, 0x12};
+        assert(legacy42HciCompletionCheck(ccErr, sizeof(ccErr), &errCode, &enOk) && errCode == 0x200612 && !enOk);
+        const uint8_t ccOk[6] = {0x0e, 4, 1, 0x0a, 0x20, 0x00};
+        assert(legacy42HciCompletionCheck(ccOk, sizeof(ccOk), &errCode, &enOk) && errCode == 0 && enOk);
+        const uint8_t ccOther[6] = {0x0e, 4, 1, 0x09, 0x10, 0x00};
+        assert(!legacy42HciCompletionCheck(ccOther, sizeof(ccOther), &errCode, &enOk) && errCode == 0 && !enOk);
     }
 
     puts("BTLEAdvLegacy42: BT 5.0 Ext Adv -> BT 4.2 Legacy Adv, AirDrop priority, AD truncation, 0x1009 marker, caps: passed");
