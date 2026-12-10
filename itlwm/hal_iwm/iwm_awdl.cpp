@@ -411,20 +411,15 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
             return iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, slen, &scmd, statusOut);
         };
 
+        // iwm-8000C-36 firmware accepts ADD_STA on LISTENER (MAC #2) but never drains TXQ #2 from it
+        // (tx=16/0/0 q=16); keep IWM_AWDL_STA_ID on P2P_DEVICE (MAC #1) for TX while LISTENER (MAC #2)
+        // runs 50/50 TIME_QUOTA on PHY #1 for continuous RX (rxA=299, err=0).
         uint32_t status = IWM_ADD_STA_SUCCESS;
         a.sta_on_listener = false;
-        if (a.listener_active) {
-            err = sendAddSta(IWM_AWDL_LISTENER_MAC_ID, 0, &status);
-            if (!err && (status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS)
-                a.sta_on_listener = true;
-        }
-        if (!a.sta_on_listener) {
-            status = IWM_ADD_STA_SUCCESS;
-            err = sendAddSta(a.mac_id, a.mac_color, &status);
-            if (err || (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
-                XYLog("%s: AWDL add_sta failed (err=%d status=0x%x)\n", DEVNAME(sc), err, status);
-                return err ? err : EIO;
-            }
+        err = sendAddSta(a.mac_id, a.mac_color, &status);
+        if (err || (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
+            XYLog("%s: AWDL add_sta failed (err=%d status=0x%x)\n", DEVNAME(sc), err, status);
+            return err ? err : EIO;
         }
         a.sta_active = true;
     }
