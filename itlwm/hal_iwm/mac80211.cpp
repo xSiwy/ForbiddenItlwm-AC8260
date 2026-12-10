@@ -2263,6 +2263,14 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         if (running)
             n_ifs[id] = 1;
     }
+    if (running && sc->sc_awdl.enabled && sc->sc_awdl.binding_active &&
+        sc->sc_awdl.listener_active && sc->sc_awdl.quota_wanted && !sc->sc_awdl.quota_failed) {
+        const uint16_t awdlId = sc->sc_awdl.phy_id;
+        if (awdlId < IWM_MAX_BINDINGS && colors[awdlId] < 0) {
+            colors[awdlId] = sc->sc_phyctxt[awdlId].color;
+            n_ifs[awdlId] = 1;
+        }
+    }
     
     /*
      * The FW's scheduling session consists of
@@ -2680,6 +2688,8 @@ iwm_run_stop(struct iwm_softc *sc)
     iwm_disable_beacon_filter(sc);
     
     if (!isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
+        sc->sc_awdl.quota_wanted = false;
+        sc->sc_awdl.quota_active = false;
         err = iwm_update_quotas(sc, in, 0);
         if (err) {
             XYLog("%s: could not update quotas (error %d)\n",

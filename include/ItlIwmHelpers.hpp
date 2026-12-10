@@ -86,6 +86,13 @@ inline bool isAwdlCoexEnabled(bool optInFlag, bool iwmOffFlag, bool globalAwdlOf
     return optInFlag && !iwmOffFlag && !globalAwdlOffFlag && buildAllowed;
 }
 
+// Continuous 50/50 LISTENER quota mode is active when firmware accepted both PHY #1 in TIME_QUOTA
+// and IWM_AWDL_STA_ID on the LISTENER MAC (carrying awdl0's MAC address), mirroring ItlIwx.
+inline bool useListenerQuotaMode(bool quotaActive, bool staOnListener)
+{
+    return quotaActive && staOnListener;
+}
+
 // Validates and chooses an AWDL social channel (6 on 2.4 GHz, 44 or 149 on 5 GHz).
 inline uint8_t selectAwdlChannel(uint8_t requested, bool band5GHzSupported)
 {

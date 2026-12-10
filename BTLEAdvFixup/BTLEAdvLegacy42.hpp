@@ -194,6 +194,7 @@ struct Legacy42State {
     bool hasGeneralRandomAddr;
     bool legacyAdvertising;
     int8_t activeHandle; // -1 if none
+    uint8_t lastAdvertisedScore; // 0=empty, 1=generic, 2=Apple Continuity, 3=AirDrop 0x05
     uint32_t orderCounter;
     uint32_t translatedCount;
     uint32_t advertisedCount;
@@ -342,6 +343,7 @@ inline void syncActiveLegacyAdvertiser(Legacy42State &s, Legacy42Batch &out, boo
 
     s.legacyAdvertising = true;
     s.activeHandle = target;
+    s.lastAdvertisedScore = scoreLegacyAdPayload(set.advData, set.advDataLen);
     ++s.advertisedCount;
 }
 
@@ -463,8 +465,10 @@ inline Legacy42Batch processLegacy42Command(Legacy42State &s, const uint8_t *hci
                 if (set.enabled) {
                     const bool wasActive = s.legacyAdvertising && s.activeHandle == int8_t(h);
                     syncActiveLegacyAdvertiser(s, out, false);
-                    if (wasActive && s.legacyAdvertising && s.activeHandle == int8_t(h))
+                    if (wasActive && s.legacyAdvertising && s.activeHandle == int8_t(h)) {
+                        s.lastAdvertisedScore = scoreLegacyAdPayload(set.advData, set.advDataLen);
                         emitLegacyAdvData(out, set);
+                    }
                 }
             }
         }

@@ -135,7 +135,7 @@ iwm_awdl_publish_diag(struct iwm_softc *sc)
     const int queued = (qid < nitems(sc->txq)) ? sc->txq[qid].queued : -1;
     char buf[256];
     snprintf(buf, sizeof(buf),
-             "%s ch=%u w=%u(%u) mac=%u ls=%u bind=%u sta=%u txq=%u addr=%u peer=%u el=%u/%u/%u te=%u/%u err=%u rxA=%u rxD=%u rxO=%u tx=%u/%u/%u q=%d",
+             "%s ch=%u w=%u(%u) mac=%u ls=%u bind=%u sta=%u sl=%u qt=%u txq=%u addr=%u peer=%u el=%u/%u/%u te=%u/%u err=%u rxA=%u rxD=%u rxO=%u tx=%u/%u/%u q=%d",
              a.enabled ? "on" : "off",
              static_cast<unsigned>(a.channel),
              a.phy_width_80 ? 80U : 20U,
@@ -144,6 +144,8 @@ iwm_awdl_publish_diag(struct iwm_softc *sc)
              a.listener_active ? 1U : 0U,
              a.binding_active ? 1U : 0U,
              a.sta_active ? 1U : 0U,
+             a.sta_on_listener ? 1U : 0U,
+             a.quota_active ? 1U : 0U,
              a.txq_active ? 1U : 0U,
              a.addr_applied ? 1U : 0U,
              a.peer_known ? 1U : 0U,
@@ -386,30 +388,77 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
     }
 
     if (!a.sta_active) {
-        struct iwm_add_sta_cmd scmd;
-        memset(&scmd, 0, sizeof(scmd));
-        scmd.sta_id = IWM_AWDL_STA_ID;
-        if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE))
-            scmd.station_type = IWM_STA_GENERAL_PURPOSE;
-        scmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
-        IEEE80211_ADDR_COPY(scmd.addr, etherbroadcastaddr);
-        scmd.tfd_queue_msk = htole32(1U << qid);
-        scmd.tid_disable_tx = htole16(0xffff);
-        scmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
-        scmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
+        auto sendAddSta = [&](uint32_t macId, uint32_t macColor, uint32_t *statusOut) {
+            struct iwm_add_sta_cmd scmd;
+            memset(&scmd, 0, sizeof(scmd));
+            scmd.sta_id = IWM_AWDL_STA_ID;
+            if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE))
+                scmd.station_type = IWM_STA_GENERAL_PURPOSE;
+            scmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(macId, macColor));
+            IEEE80211_ADDR_COPY(scmd.addr, etherbroadcastaddr);
+            scmd.tfd_queue_msk = htole32(1U << qid);
+            scmd.tid_disable_tx = htole16(0xffff);
+            scmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+            scmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
+
+            const size_t slen = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ?
+                sizeof(scmd) : sizeof(struct iwm_add_sta_cmd_v7);
+            return iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, slen, &scmd, statusOut);
+        };
 
         uint32_t status = IWM_ADD_STA_SUCCESS;
-        const size_t slen = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ?
-            sizeof(scmd) : sizeof(struct iwm_add_sta_cmd_v7);
-        err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, slen, &scmd, &status);
-        if (err || (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
-            XYLog("%s: AWDL add_sta failed (err=%d status=0x%x)\n", DEVNAME(sc), err, status);
-            return err ? err : EIO;
+        a.sta_on_listener = false;
+        if (a.listener_active) {
+            err = sendAddSta(IWM_AWDL_LISTENER_MAC_ID, 0, &status);
+            if (!err && (status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS)
+                a.sta_on_listener = true;
+        }
+        if (!a.sta_on_listener) {
+            status = IWM_ADD_STA_SUCCESS;
+            err = sendAddSta(a.mac_id, a.mac_color, &status);
+            if (err || (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
+                XYLog("%s: AWDL add_sta failed (err=%d status=0x%x)\n", DEVNAME(sc), err, status);
+                return err ? err : EIO;
+            }
         }
         a.sta_active = true;
     }
 
     return 0;
+}
+
+void ItlIwm::
+iwm_awdl_sync_quota(struct iwm_softc *sc, bool want)
+{
+    struct iwm_awdl_state &a = sc->sc_awdl;
+    if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
+        a.quota_wanted = want && a.binding_active && a.listener_active;
+        a.quota_active = a.quota_wanted;
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_node *in = reinterpret_cast<struct iwm_node *>(ic->ic_bss);
+    const bool staReady = ic->ic_state == IEEE80211_S_RUN && in && in->in_phyctxt &&
+                          (sc->sc_flags & IWM_FLAG_BINDING_ACTIVE) != 0 &&
+                          (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)) == 0;
+    if (want) {
+        if (!staReady || !a.binding_active || !a.listener_active || a.quota_failed || a.quota_active)
+            return;
+        a.quota_wanted = true;
+        if (iwm_update_quotas(sc, in, 1) == 0) {
+            a.quota_active = true;
+        } else {
+            a.quota_failed = true;
+            a.quota_wanted = false;
+            a.quota_active = false;
+            (void)iwm_update_quotas(sc, in, 1);
+        }
+    } else if (a.quota_wanted || a.quota_active) {
+        a.quota_wanted = false;
+        a.quota_active = false;
+        if (staReady)
+            (void)iwm_update_quotas(sc, in, 1);
+    }
 }
 
 void ItlIwm::
@@ -446,6 +495,7 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
 
     if (!(sc->sc_flags & (IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
         iwm_awdl_stop_listen_te(sc);
+        iwm_awdl_sync_quota(sc, false);
 
         if (a.txq_active && isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) {
             struct iwm_scd_txq_cfg_cmd qcmd;
@@ -500,6 +550,9 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     a.te_active = false;
     a.te_uid = 0;
     a.sta_active = false;
+    a.sta_on_listener = false;
+    a.quota_wanted = false;
+    a.quota_active = false;
     a.txq_active = false;
     a.binding_active = false;
     a.listener_active = false;
@@ -758,7 +811,8 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
 {
 #if defined(ITL_AWDL_NATIVE)
     struct iwm_awdl_state &a = sc->sc_awdl;
-    if (!a.enabled || !a.te_active || !a.sta_active || !a.txq_active || !itlAWDLSyncOn)
+    const bool radioReady = a.te_active || ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener);
+    if (!a.enabled || !radioReady || !a.sta_active || !a.txq_active || !itlAWDLSyncOn)
         return;
 
     iwm_awdl_update_election(sc, nowUS);
@@ -892,7 +946,8 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
                 mbuf_freem(copy);
             }
             // Peer just transmitted on our channel: it is awake right now, so reply with synced MI & queued data.
-            if (fromPeer && sc->sc_awdl.te_active)
+            if (fromPeer && (sc->sc_awdl.te_active ||
+                             ItlIwmAC8260::useListenerQuotaMode(sc->sc_awdl.quota_active, sc->sc_awdl.sta_on_listener)))
                 iwm_awdl_drain_tx(sc, nowUS, true);
         }
 #endif
@@ -919,7 +974,8 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
             memset(sc->sc_awdl.rx_data_buf + total, 0, 4);
             itlAWDLObserveData(getController(), sc->sc_awdl.rx_data_buf, total + 4);
         }
-        if (sc->sc_awdl.te_active)
+        if (sc->sc_awdl.te_active ||
+            ItlIwmAC8260::useListenerQuotaMode(sc->sc_awdl.quota_active, sc->sc_awdl.sta_on_listener))
             iwm_awdl_drain_tx(sc, nowUS, false);
 #endif
         mbuf_freem(m);
@@ -974,6 +1030,10 @@ iwm_awdl_tick(struct iwm_softc *sc)
         hasPeerTiming, inAwStart, aheadNowUS, aheadAfterGapUS, minAfterGapMs, win.tickIntervalMs);
     uint32_t nextTickMs = aligned.delayMs;
 
+    ++a.ticks;
+    if ((!wantAwdl || !staAssociated) && a.quota_active)
+        iwm_awdl_sync_quota(sc, false);
+
     if (!busy && wantAwdl && !a.te_active) {
         bool stepFailed = false;
         if (!a.mac_active || !a.binding_active || !a.sta_active || !a.txq_active) {
@@ -982,6 +1042,11 @@ iwm_awdl_tick(struct iwm_softc *sc)
         }
         if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             return;
+        if (!stepFailed && staAssociated && a.binding_active && a.listener_active && !a.quota_active && !a.quota_failed) {
+            iwm_awdl_sync_quota(sc, true);
+            if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
+                return;
+        }
         if (!stepFailed && a.mac_active && a.addr_known && !a.addr_applied) {
             const int addrErr = a.listener_active ?
                 iwm_awdl_send_listener_mac(sc, IWM_FW_CTXT_ACTION_MODIFY) :
@@ -991,7 +1056,11 @@ iwm_awdl_tick(struct iwm_softc *sc)
             if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
                 return;
         }
-        if (!stepFailed && a.mac_active && a.binding_active && aligned.startNow) {
+        if (!stepFailed && ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener)) {
+            iwm_awdl_drain_tx(sc, nowUS, true);
+            if (nextTickMs > 64U)
+                nextTickMs = 64U;
+        } else if (!stepFailed && a.mac_active && a.binding_active && aligned.startNow) {
             if (iwm_awdl_start_listen_te(sc, win.listenDurationTU) != 0)
                 stepFailed = true;
         }
@@ -1011,7 +1080,7 @@ iwm_awdl_tick(struct iwm_softc *sc)
         }
     }
 
-    if (((a.te_starts + a.te_errors) & 0x0fU) == 0)
+    if ((a.ticks & 0x0fU) == 0)
         iwm_awdl_publish_diag(sc);
 
     if (sc->sc_awdl_to && !(sc->sc_flags & IWM_FLAG_SHUTDOWN))
@@ -1044,6 +1113,10 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     sc->sc_awdl.listener_active = false;
     sc->sc_awdl.binding_active = false;
     sc->sc_awdl.sta_active = false;
+    sc->sc_awdl.sta_on_listener = false;
+    sc->sc_awdl.quota_wanted = false;
+    sc->sc_awdl.quota_active = false;
+    sc->sc_awdl.quota_failed = false;
     sc->sc_awdl.txq_active = false;
     sc->sc_awdl.te_active = false;
     sc->sc_awdl.addr_applied = false;

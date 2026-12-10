@@ -521,6 +521,10 @@ struct iwm_awdl_state {
     bool listener_active;
     bool binding_active;
     bool sta_active;
+    bool sta_on_listener;
+    bool quota_wanted;
+    bool quota_active;
+    bool quota_failed;
     bool txq_active;
     bool te_active;
     bool addr_known;
@@ -542,6 +546,7 @@ struct iwm_awdl_state {
     uint32_t te_starts;
     uint32_t te_ends;
     uint32_t te_errors;
+    uint32_t ticks;
     uint32_t rx_action;
     uint32_t rx_data;
     uint32_t rx_other;

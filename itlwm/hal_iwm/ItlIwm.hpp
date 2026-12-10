@@ -459,6 +459,7 @@ public:
     int    iwm_awdl_setup_context(struct iwm_softc *, uint8_t);
     int    iwm_awdl_send_mac_ctxt(struct iwm_softc *, uint32_t);
     int    iwm_awdl_send_listener_mac(struct iwm_softc *, uint32_t);
+    void   iwm_awdl_sync_quota(struct iwm_softc *, bool);
     void   iwm_awdl_teardown_context(struct iwm_softc *);
     int    iwm_awdl_phy_ctxt(struct iwm_softc *, struct iwm_phy_ctxt *, uint8_t, uint32_t, bool);
     int    iwm_awdl_start_listen_te(struct iwm_softc *, uint32_t);

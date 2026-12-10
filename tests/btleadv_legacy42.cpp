@@ -96,7 +96,7 @@ int main() {
         assert(cmdOp(be.cmds[2]) == kOpLegacyAdvData && be.cmds[2].bytes[3] == 28 &&
                !memcmp(be.cmds[2].bytes + 4, airdropAd, 28));
         assert(cmdOp(be.cmds[3]) == kOpLegacyAdvEnable && be.cmds[3].bytes[3] == 0x01);
-        assert(s.legacyAdvertising && s.activeHandle == 1 && s.advertisedCount == 1);
+        assert(s.legacyAdvertising && s.activeHandle == 1 && s.advertisedCount == 1 && s.lastAdvertisedScore == 3);
     }
 
     // 4. Priority selection: enable a generic non-Apple set on handle 2 -> AirDrop handle 1 MUST stay active
