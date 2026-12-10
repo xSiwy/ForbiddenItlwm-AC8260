@@ -510,6 +510,7 @@ struct iwm_ba_task_data {
 };
 
 #define IWM_AWDL_MAC_ID 1
+#define IWM_AWDL_LISTENER_MAC_ID 2
 #define IWM_AWDL_PHY_ID 1
 #define IWM_AWDL_STA_ID IWM_MONITOR_STA_ID
 
@@ -517,6 +518,7 @@ struct iwm_awdl_state {
     bool enabled;
     bool flags_read;
     bool mac_active;
+    bool listener_active;
     bool binding_active;
     bool sta_active;
     bool txq_active;
@@ -542,6 +544,7 @@ struct iwm_awdl_state {
     uint32_t te_errors;
     uint32_t rx_action;
     uint32_t rx_data;
+    uint32_t rx_other;
     uint32_t tx_sent;
     uint32_t tx_ok;
     uint32_t tx_fail;
