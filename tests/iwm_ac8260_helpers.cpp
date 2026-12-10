@@ -97,6 +97,22 @@ int main()
         assert(computeAwdlWindow(true, 60).listenDurationTU == 60);
         assert(computeAwdlWindow(true, 5).listenDurationTU == 32);
         assert(computeAwdlWindow(true, 500).listenDurationTU == 32);
+
+        // Phase-locked AW tick alignment.
+        const AwdlAlignedTick noPeer = computeAlignedTick(false, false, 50000, 20000, 80, 120);
+        assert(noPeer.startNow && noPeer.delayMs == 120);
+
+        const AwdlAlignedTick defer = computeAlignedTick(true, false, 50000, 20000, 80, 120);
+        assert(!defer.startNow && defer.delayMs == 47);
+
+        const AwdlAlignedTick inAw = computeAlignedTick(true, true, 50000, 25000, 80, 120);
+        assert(inAw.startNow && inAw.delayMs == 102);
+
+        const AwdlAlignedTick imminent = computeAlignedTick(true, false, 10000, 15000, 80, 120);
+        assert(imminent.startNow && imminent.delayMs == 92);
+
+        const AwdlAlignedTick hugeGap = computeAlignedTick(true, false, 600000, 0, 80, 120);
+        assert(hugeGap.startNow && hugeGap.delayMs == 120);
     }
 
     // 4. AWDL Action and Data frame classifiers.

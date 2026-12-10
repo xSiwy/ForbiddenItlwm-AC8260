@@ -128,6 +128,39 @@ inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDur
     return w;
 }
 
+struct AwdlAlignedTick {
+    bool startNow;
+    uint32_t delayMs;
+};
+
+// Phase-locks P2P_DEV listen Time Events to the peer's next present Availability Window (3 ms lead).
+// Defers starting a TE only when peer timing is fresh and the next present AW is >14 ms away (<=400 ms).
+inline AwdlAlignedTick computeAlignedTick(bool hasPeerTiming, bool inAwStart,
+                                          uint64_t aheadNowUS, uint64_t aheadAfterGapUS,
+                                          uint32_t minAfterGapMs, uint32_t fallbackMs)
+{
+    AwdlAlignedTick out {true, fallbackMs};
+    if (!hasPeerTiming)
+        return out;
+    if (!inAwStart && aheadNowUS > 14000ULL && aheadNowUS <= 400000ULL) {
+        out.startNow = false;
+        const uint32_t ms = static_cast<uint32_t>((aheadNowUS - 3000ULL) / 1000ULL);
+        out.delayMs = ms < 5U ? 5U : ms;
+        return out;
+    }
+    if (aheadAfterGapUS > 0 && aheadAfterGapUS <= 400000ULL) {
+        const uint64_t targetUS = static_cast<uint64_t>(minAfterGapMs) * 1000ULL + aheadAfterGapUS;
+        const uint64_t leadUS = targetUS > 3000ULL ? (targetUS - 3000ULL) : 1000ULL;
+        uint32_t ms = static_cast<uint32_t>(leadUS / 1000ULL);
+        if (ms < minAfterGapMs)
+            ms = minAfterGapMs;
+        if (ms > 320U)
+            ms = 320U;
+        out.delayMs = ms;
+    }
+    return out;
+}
+
 inline bool sameMac(const uint8_t *a, const uint8_t *b)
 {
     for (unsigned i = 0; i < 6; ++i)

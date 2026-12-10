@@ -9421,8 +9421,32 @@ void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac)
 // -itlschedclock and the election ran in the last second. Following a peer: its master, our sync node, the
 // distance, the master's metric and counter, and the master's clock when its sync TLV is recent (else our
 // own). Our own master: ourselves and our own clock. False otherwise (frames as before).
+static bool awdlExternalClockValid;
+static uint64_t awdlExternalClockUS;
+static ItlAWDL::ElectionAdvert awdlExternalAdvert;
+static ItlAWDL::Clock awdlExternalClock;
+void itlAWDLSetExternalClock(const ItlAWDL::ElectionAdvert *advert, const ItlAWDL::Clock *clock, uint64_t nowUS)
+{
+    if (!advert || !clock) {
+        awdlExternalClockValid = false;
+        return;
+    }
+    awdlExternalAdvert = *advert;
+    awdlExternalClock = *clock;
+    awdlExternalClockUS = nowUS;
+    awdlExternalClockValid = true;
+}
+
 bool itlAWDLClockState(ItlAWDL::ElectionAdvert *advert, ItlAWDL::Clock *clock)
 {
+    if (advert && clock && awdlExternalClockValid) {
+        const uint64_t now = awdlUptimeUS();
+        if (now >= awdlExternalClockUS && now - awdlExternalClockUS <= 2000000ULL) {
+            *advert = awdlExternalAdvert;
+            *clock = awdlExternalClock;
+            return true;
+        }
+    }
     if (!advert || !clock || !awdlSchedClock || !awdlSchedElectionRunUS || !awdlSchedSp || awdlSchedSpOff ||
         awdlUptimeUS() - awdlSchedElectionRunUS > 1000000ULL)
         return false;

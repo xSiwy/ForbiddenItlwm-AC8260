@@ -525,6 +525,9 @@ struct iwm_awdl_state {
     bool addr_applied;
     bool phy_width_80;
     bool peer_known;
+    bool elect_following;
+    bool elect_clock_valid;
+    uint8_t phy80_reason;
     uint8_t channel;
     uint8_t req_channel;
     uint8_t consec_errors;
@@ -544,6 +547,7 @@ struct iwm_awdl_state {
     uint32_t tx_fail;
     uint32_t duration_override_tu;
     uint64_t last_peer_us;
+    uint64_t last_sync_tx_us;
     uint8_t rx_data_buf[2052];
 };
 
