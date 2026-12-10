@@ -546,7 +546,7 @@ struct iwm_awdl_state {
     uint32_t te_starts;
     uint32_t te_ends;
     uint32_t te_errors;
-    uint32_t ticks;
+    uint32_t tick_count;
     uint32_t rx_action;
     uint32_t rx_data;
     uint32_t rx_other;

@@ -1030,7 +1030,7 @@ iwm_awdl_tick(struct iwm_softc *sc)
         hasPeerTiming, inAwStart, aheadNowUS, aheadAfterGapUS, minAfterGapMs, win.tickIntervalMs);
     uint32_t nextTickMs = aligned.delayMs;
 
-    ++a.ticks;
+    ++a.tick_count;
     if ((!wantAwdl || !staAssociated) && a.quota_active)
         iwm_awdl_sync_quota(sc, false);
 
@@ -1080,7 +1080,7 @@ iwm_awdl_tick(struct iwm_softc *sc)
         }
     }
 
-    if ((a.ticks & 0x0fU) == 0)
+    if ((a.tick_count & 0x0fU) == 0)
         iwm_awdl_publish_diag(sc);
 
     if (sc->sc_awdl_to && !(sc->sc_flags & IWM_FLAG_SHUTDOWN))
