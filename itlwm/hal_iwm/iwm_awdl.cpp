@@ -1091,7 +1091,7 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
             if (sc->sc_awdl.te_active)
                 iwm_awdl_drain_tx(sc, nowUS, false);
             else
-                iwm_awdl_kick_reply_te(sc, nowUS, true);
+                iwm_awdl_kick_reply_te(sc, nowUS);
         }
 #endif
         mbuf_freem(m);
