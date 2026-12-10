@@ -153,13 +153,18 @@ int main()
         assert(!isAwdlDataFrame(data, sizeof(data)));
     }
 
-    // 5. Management queue index selection (DQA vs legacy) & LISTENER quota mode gate.
+    // 5. Management queue index selection (DQA vs legacy) & LISTENER quota mode + TX-stall gate.
     assert(mgmtTxQueueIndex(true, 5, 0) == 5);
     assert(mgmtTxQueueIndex(false, 5, 0) == 0);
     assert(useListenerQuotaMode(true, true));
+    assert(!useListenerQuotaMode(true, true, true));
     assert(!useListenerQuotaMode(true, false));
     assert(!useListenerQuotaMode(false, true));
     assert(!useListenerQuotaMode(false, false));
+    assert(isQuotaTxStalled(4, 0, 0, 4));
+    assert(!isQuotaTxStalled(3, 0, 0, 3));
+    assert(!isQuotaTxStalled(10, 1, 0, 4));
+    assert(!isQuotaTxStalled(10, 0, 1, 4));
 
     puts("ItlIwmHelpers (AC 8260): MAC in-place, leave-BSS, AWDL coex, quota gate & classifiers: passed");
     return 0;

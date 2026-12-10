@@ -9355,14 +9355,63 @@ bool itlAWDLAwEnd(uint8_t *out, size_t length)
 
 // AirportItlwmV2.cpp, -itlawdlstats: the AWDL data frames the listener received and sent so far
 // (cumulative), for IO80211's AWDL data-mode monitor (IO80211PeerManager::updateLocalCounters: stats +0x18 RX
+// External HAL (e.g. ItlIwm AC 8260) data counters & recent unicast peers so monitorAWDLDataMode
+// and runPeerCache() see real AirDrop traffic when ItlIwx is not attached.
+static bool awdlExtDataActive;
+static uint32_t awdlExtDataRx, awdlExtDataTx;
+static ItlAWDL::DataPeer awdlExtPeers[ItlAWDL::PeerCacheRequests::kPeers];
+static unsigned awdlExtPeerCount;
+
+void itlAWDLResetExternalData()
+{
+    awdlExtDataActive = false;
+    awdlExtDataRx = 0;
+    awdlExtDataTx = 0;
+    awdlExtPeerCount = 0;
+    memset(awdlExtPeers, 0, sizeof(awdlExtPeers));
+}
+
+void itlAWDLNoteExternalData(const uint8_t *peerMac, bool isRx, uint64_t nowUS)
+{
+    awdlExtDataActive = true;
+    if (isRx)
+        ++awdlExtDataRx;
+    else
+        ++awdlExtDataTx;
+    if (!peerMac || (peerMac[0] & 1U))
+        return;
+    for (unsigned i = 0; i < awdlExtPeerCount; ++i) {
+        if (!memcmp(awdlExtPeers[i].addr, peerMac, 6)) {
+            if (isRx)
+                awdlExtPeers[i].rxUS = nowUS;
+            else
+                awdlExtPeers[i].txUS = nowUS;
+            return;
+        }
+    }
+    const unsigned slot = awdlExtPeerCount < ItlAWDL::PeerCacheRequests::kPeers ?
+        awdlExtPeerCount++ : (ItlAWDL::PeerCacheRequests::kPeers - 1U);
+    memcpy(awdlExtPeers[slot].addr, peerMac, 6);
+    awdlExtPeers[slot].rxUS = isRx ? nowUS : 0;
+    awdlExtPeers[slot].txUS = isRx ? 0 : nowUS;
+}
+
 // packets, +0x08 TX packets). false when the listener isn't up.
 bool itlAWDLDataCounts(uint32_t *rxPkts, uint32_t *txPkts)
 {
-    if (!rxPkts || !txPkts || !awdlCoexMultiActive)
+    if (!rxPkts || !txPkts)
         return false;
-    *rxPkts = awdlCoexAwdlData;
-    *txPkts = awdlCoexDataTx;
-    return true;
+    if (awdlCoexMultiActive) {
+        *rxPkts = awdlCoexAwdlData;
+        *txPkts = awdlCoexDataTx;
+        return true;
+    }
+    if (awdlExtDataActive) {
+        *rxPkts = awdlExtDataRx;
+        *txPkts = awdlExtDataTx;
+        return true;
+    }
+    return false;
 }
 
 // AirportItlwmV2.cpp's getPEER_CACHE_MAXIMUM_SIZE: how many peers get their own firmware station (one without
@@ -9381,10 +9430,22 @@ unsigned itlAWDLPeerCacheMaximum()
 // data path would have recorded on the peer; *nowUS is the driver's uptime they are measured against.
 unsigned itlAWDLDataPeers(ItlAWDL::DataPeer *out, unsigned max, uint64_t withinUS, uint64_t *nowUS)
 {
-    if (!out || !max || !nowUS || !awdlCoexMultiActive)
+    if (!out || !max || !nowUS)
         return 0;
     const uint64_t now = awdlUptimeUS();
     *nowUS = now;
+    if (!awdlCoexMultiActive) {
+        if (!awdlExtDataActive)
+            return 0;
+        unsigned n = 0;
+        for (unsigned i = 0; i < awdlExtPeerCount && n < max; ++i) {
+            const ItlAWDL::DataPeer &p = awdlExtPeers[i];
+            if (ItlAWDL::recentData(p.rxUS, p.txUS, now, withinUS))
+                n = ItlAWDL::addDataPeer(out, n, max, p.addr, p.rxUS <= now ? p.rxUS : 0,
+                                         p.txUS <= now ? p.txUS : 0);
+        }
+        return n;
+    }
     unsigned n = 0;
     for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots && n < max; ++i) {
         const ItlAWDL::PeerSlot &s = awdlPeers[i];

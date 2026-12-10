@@ -87,10 +87,17 @@ inline bool isAwdlCoexEnabled(bool optInFlag, bool iwmOffFlag, bool globalAwdlOf
 }
 
 // Continuous 50/50 LISTENER quota mode is active when firmware accepted both PHY #1 in TIME_QUOTA
-// and IWM_AWDL_STA_ID on the LISTENER MAC (carrying awdl0's MAC address), mirroring ItlIwx.
-inline bool useListenerQuotaMode(bool quotaActive, bool staOnListener)
+// and IWM_AWDL_STA_ID on the LISTENER MAC (carrying awdl0's MAC address), mirroring ItlIwx,
+// and TXQ has not stalled on LISTENER.
+inline bool useListenerQuotaMode(bool quotaActive, bool staOnListener, bool txStalled = false)
 {
-    return quotaActive && staOnListener;
+    return quotaActive && staOnListener && !txStalled;
+}
+
+// Detects if LISTENER-owned TXQ accepted frames into DMA ring without any firmware TX completions.
+inline bool isQuotaTxStalled(uint32_t txSent, uint32_t txOk, uint32_t txFail, int queued)
+{
+    return txSent >= 4U && txOk == 0U && txFail == 0U && queued >= 4;
 }
 
 // Validates and chooses an AWDL social channel (6 on 2.4 GHz, 44 or 149 on 5 GHz).

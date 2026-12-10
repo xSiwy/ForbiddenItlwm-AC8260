@@ -525,6 +525,7 @@ struct iwm_awdl_state {
     bool quota_wanted;
     bool quota_active;
     bool quota_failed;
+    bool quota_tx_stalled;
     bool txq_active;
     bool te_active;
     bool addr_known;

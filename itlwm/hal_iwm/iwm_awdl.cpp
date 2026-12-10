@@ -26,6 +26,9 @@ extern IOReturn itlAWDLReceiveAction(IOEthernetController *owner, mbuf_t packet,
 extern void itlAWDLObserveData(IOEthernetController *owner, const uint8_t *frame, size_t length);
 extern IOReturn itlAWDLBuildSyncProbe(IOEthernetController *owner, mbuf_t *packet, uint64_t nowUS);
 extern IOReturn itlAWDLBuildTransmit(IOEthernetController *owner, mbuf_t *packet);
+extern bool itlAWDLServiceTransmit(IOEthernetController *owner);
+extern void itlAWDLNoteExternalData(const uint8_t *peerMac, bool isRx, uint64_t nowUS);
+extern void itlAWDLResetExternalData();
 extern volatile uint32_t itlAWDLSyncOn;
 extern volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown;
 extern volatile uint32_t itlAWDLSelfElectionId, itlAWDLSelfElectionIdKnown;
@@ -145,7 +148,7 @@ iwm_awdl_publish_diag(struct iwm_softc *sc)
              a.binding_active ? 1U : 0U,
              a.sta_active ? 1U : 0U,
              a.sta_on_listener ? 1U : 0U,
-             a.quota_active ? 1U : 0U,
+             a.quota_active ? (a.quota_tx_stalled ? 2U : 1U) : 0U,
              a.txq_active ? 1U : 0U,
              a.addr_applied ? 1U : 0U,
              a.peer_known ? 1U : 0U,
@@ -334,10 +337,12 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
             bcmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
             bcmd.action = htole32(IWM_FW_CTXT_ACTION_ADD);
             bcmd.phy = htole32(IWM_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
-            bcmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
-            int idx = 1;
+            int idx = 0;
+            // Put LISTENER first in binding (mirrors ItlIwx) so firmware prioritizes LISTENER on PHY #1.
             if (includeListener && idx < IWM_MAX_MACS_IN_BINDING)
                 bcmd.macs[idx++] = htole32(IWM_FW_CMD_ID_AND_COLOR(IWM_AWDL_LISTENER_MAC_ID, 0));
+            if (idx < IWM_MAX_MACS_IN_BINDING)
+                bcmd.macs[idx++] = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
             for (; idx < IWM_MAX_MACS_IN_BINDING; idx++)
                 bcmd.macs[idx] = htole32(IWM_FW_CTXT_INVALID);
             if (channel <= 14 || !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_CDB_SUPPORT))
@@ -496,6 +501,9 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     if (!(sc->sc_flags & (IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL))) {
         iwm_awdl_stop_listen_te(sc);
         iwm_awdl_sync_quota(sc, false);
+#if defined(ITL_AWDL_NATIVE)
+        (void)itlAWDLServiceTransmit(getController());
+#endif
 
         if (a.txq_active && isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) {
             struct iwm_scd_txq_cfg_cmd qcmd;
@@ -519,10 +527,11 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
             bcmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
             bcmd.action = htole32(IWM_FW_CTXT_ACTION_REMOVE);
             bcmd.phy = htole32(IWM_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
-            bcmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
-            int idx = 1;
+            int idx = 0;
             if (a.listener_active && idx < IWM_MAX_MACS_IN_BINDING)
                 bcmd.macs[idx++] = htole32(IWM_FW_CMD_ID_AND_COLOR(IWM_AWDL_LISTENER_MAC_ID, 0));
+            if (idx < IWM_MAX_MACS_IN_BINDING)
+                bcmd.macs[idx++] = htole32(IWM_FW_CMD_ID_AND_COLOR(a.mac_id, a.mac_color));
             for (; idx < IWM_MAX_MACS_IN_BINDING; idx++)
                 bcmd.macs[idx] = htole32(IWM_FW_CTXT_INVALID);
             const size_t blen = isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) ?
@@ -553,6 +562,7 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     a.sta_on_listener = false;
     a.quota_wanted = false;
     a.quota_active = false;
+    a.quota_tx_stalled = false;
     a.txq_active = false;
     a.binding_active = false;
     a.listener_active = false;
@@ -811,10 +821,13 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
 {
 #if defined(ITL_AWDL_NATIVE)
     struct iwm_awdl_state &a = sc->sc_awdl;
-    const bool radioReady = a.te_active || ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener);
+    const bool radioReady = a.te_active ||
+        ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener, a.quota_tx_stalled);
     if (!a.enabled || !radioReady || !a.sta_active || !a.txq_active || !itlAWDLSyncOn)
         return;
 
+    // Always complete previously accepted awdl0 Skywalk TX packets so the TX ring never stalls.
+    (void)itlAWDLServiceTransmit(getController());
     iwm_awdl_update_election(sc, nowUS);
 
     if (sendSync && (!a.last_sync_tx_us || nowUS < a.last_sync_tx_us || (nowUS - a.last_sync_tx_us) >= 14000ULL)) {
@@ -843,10 +856,14 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
         ((nowUS - a.last_peer_us) < 64000ULL ||
          (iwmAwdlPeerSched.timingUsable(nowUS, true) && iwmAwdlPeerSched.channelAt(nowUS) == a.channel));
     const uint8_t qid = iwmAwdlTxQueueId(sc);
-    for (int burst = 0; burst < 6; ++burst) {
+    for (int burst = 0; burst < 8; ++burst) {
         mbuf_t dataPkt = NULL;
         if (itlAWDLBuildTransmit(getController(), &dataPkt) != kIOReturnSuccess || !dataPkt)
             break;
+        uint8_t destMac[6] = {};
+        const bool haveDest = !mbuf_next(dataPkt) && mbuf_len(dataPkt) >= 10;
+        if (haveDest)
+            memcpy(destMac, mtod(dataPkt, const uint8_t *) + 4, 6);
         if (peerAwakeNow && !mbuf_next(dataPkt) && mbuf_len(dataPkt) >= 24 && mbuf_len(dataPkt) <= 2048 &&
             qid < nitems(sc->txq) && sc->txq[qid].queued < 15) {
             const uint8_t *raw = mtod(dataPkt, const uint8_t *);
@@ -859,7 +876,8 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
                     IEEE80211_ADDR_COPY(dst + 4, a.last_peer_addr);
                     mbuf_setlen(ucopy, copyLen);
                     mbuf_pkthdr_setlen(ucopy, copyLen);
-                    (void)iwm_awdl_tx_frame(sc, ucopy, a.channel);
+                    if (iwm_awdl_tx_frame(sc, ucopy, a.channel) == 0)
+                        itlAWDLNoteExternalData(a.last_peer_addr, false, nowUS);
                 } else if (ucopy) {
                     mbuf_freem(ucopy);
                 }
@@ -867,7 +885,9 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
         }
         if (iwm_awdl_tx_frame(sc, dataPkt, a.channel) != 0)
             break;
+        itlAWDLNoteExternalData(haveDest ? destMac : nullptr, false, nowUS);
     }
+    (void)itlAWDLServiceTransmit(getController());
 #else
     (void)sc;
     (void)nowUS;
@@ -947,7 +967,8 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
             }
             // Peer just transmitted on our channel: it is awake right now, so reply with synced MI & queued data.
             if (fromPeer && (sc->sc_awdl.te_active ||
-                             ItlIwmAC8260::useListenerQuotaMode(sc->sc_awdl.quota_active, sc->sc_awdl.sta_on_listener)))
+                             ItlIwmAC8260::useListenerQuotaMode(sc->sc_awdl.quota_active, sc->sc_awdl.sta_on_listener,
+                                                                sc->sc_awdl.quota_tx_stalled)))
                 iwm_awdl_drain_tx(sc, nowUS, true);
         }
 #endif
@@ -973,9 +994,11 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
             mbuf_copydata(m, 0, total, sc->sc_awdl.rx_data_buf) == 0) {
             memset(sc->sc_awdl.rx_data_buf + total, 0, 4);
             itlAWDLObserveData(getController(), sc->sc_awdl.rx_data_buf, total + 4);
+            itlAWDLNoteExternalData(sa, true, nowUS);
         }
         if (sc->sc_awdl.te_active ||
-            ItlIwmAC8260::useListenerQuotaMode(sc->sc_awdl.quota_active, sc->sc_awdl.sta_on_listener))
+            ItlIwmAC8260::useListenerQuotaMode(sc->sc_awdl.quota_active, sc->sc_awdl.sta_on_listener,
+                                               sc->sc_awdl.quota_tx_stalled))
             iwm_awdl_drain_tx(sc, nowUS, false);
 #endif
         mbuf_freem(m);
@@ -1031,8 +1054,19 @@ iwm_awdl_tick(struct iwm_softc *sc)
     uint32_t nextTickMs = aligned.delayMs;
 
     ++a.tick_count;
+#if defined(ITL_AWDL_NATIVE)
+    // Keep awdl0 Skywalk TX completion queue drained even while waiting for a Time Event or scan.
+    (void)itlAWDLServiceTransmit(getController());
+#endif
     if ((!wantAwdl || !staAssociated) && a.quota_active)
         iwm_awdl_sync_quota(sc, false);
+
+    if (!a.quota_tx_stalled && ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener, false)) {
+        const uint8_t qid = iwmAwdlTxQueueId(sc);
+        const int queued = (qid < nitems(sc->txq)) ? sc->txq[qid].queued : 0;
+        if (ItlIwmAC8260::isQuotaTxStalled(a.tx_sent, a.tx_ok, a.tx_fail, queued))
+            a.quota_tx_stalled = true;
+    }
 
     if (!busy && wantAwdl && !a.te_active) {
         bool stepFailed = false;
@@ -1056,7 +1090,7 @@ iwm_awdl_tick(struct iwm_softc *sc)
             if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
                 return;
         }
-        if (!stepFailed && ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener)) {
+        if (!stepFailed && ItlIwmAC8260::useListenerQuotaMode(a.quota_active, a.sta_on_listener, a.quota_tx_stalled)) {
             iwm_awdl_drain_tx(sc, nowUS, true);
             if (nextTickMs > 64U)
                 nextTickMs = 64U;
@@ -1107,6 +1141,7 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     itlAWDLSetFixedChannel(sc->sc_awdl.channel);
     itlAWDLSetChannelClass(sc->sc_awdl.phy_width_80 ? 128U : 0U);
     itlAWDLSetExternalClock(nullptr, nullptr, 0);
+    itlAWDLResetExternalData();
     (void)itlAWDLNoteCardStreams(&sc->sc_ic);
 #endif
     sc->sc_awdl.mac_active = false;
@@ -1117,6 +1152,7 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     sc->sc_awdl.quota_wanted = false;
     sc->sc_awdl.quota_active = false;
     sc->sc_awdl.quota_failed = false;
+    sc->sc_awdl.quota_tx_stalled = false;
     sc->sc_awdl.txq_active = false;
     sc->sc_awdl.te_active = false;
     sc->sc_awdl.addr_applied = false;
@@ -1142,6 +1178,7 @@ iwm_awdl_on_stop(struct iwm_softc *sc)
     iwmAwdlPeerSched.reset();
 #if defined(ITL_AWDL_NATIVE)
     itlAWDLSetExternalClock(nullptr, nullptr, 0);
+    itlAWDLResetExternalData();
 #endif
     iwm_awdl_teardown_context(sc);
     iwm_awdl_publish_diag(sc);
