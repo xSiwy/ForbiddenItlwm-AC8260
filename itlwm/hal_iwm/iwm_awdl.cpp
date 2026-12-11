@@ -16,7 +16,9 @@
 
 static_assert(ItlIwmAC8260::awdlVht80CtrlPos(149) == IWM_PHY_VHT_CTRL_POS_2_BELOW, "ch 149 VHT80 ctrl_pos drift");
 static_assert(ItlIwmAC8260::awdlVht80CtrlPos(44) == IWM_PHY_VHT_CTRL_POS_1_ABOVE, "ch 44 VHT80 ctrl_pos drift");
-static_assert(RATE_MCS_HT_MSK == (1U << 8) && RATE_MCS_ANT_POS == 14, "hal_iwm rate mask drift");
+static_assert(RATE_MCS_HT_MSK == (1U << 8) && RATE_MCS_VHT_MSK == (1U << 26) &&
+              RATE_MCS_CHAN_WIDTH_80 == (2U << 11) && RATE_MCS_SGI_MSK == (1U << 13) &&
+              RATE_VHT_MCS_NSS_POS == 4 && RATE_MCS_ANT_POS == 14, "hal_iwm rate mask drift");
 static_assert(IWL_RATE_12M_PLCP == 5 && IWL_RATE_24M_PLCP == 9 && IWL_RATE_36M_PLCP == 11 && IWL_RATE_54M_PLCP == 3, "hal_iwm OFDM PLCP drift");
 static_assert(IWL_RATE_HT_SISO_MCS_7_PLCP == 7 && IWL_RATE_HT_MIMO2_MCS_7_PLCP == 0xF, "hal_iwm HT MCS PLCP drift");
 
@@ -146,8 +148,9 @@ iwm_awdl_init_flags(struct iwm_softc *sc)
     else
         sc->sc_awdl.duration_override_tu = 0;
 
-    int noHt = 0;
+    int noHt = 0, noVht = 0;
     sc->sc_awdl.ht_disabled = PE_parse_boot_argn("-iwmawdlnoht", &noHt, sizeof(noHt));
+    sc->sc_awdl.vht_disabled = PE_parse_boot_argn("-iwmawdlnovht", &noVht, sizeof(noVht));
 
     IORegistryEntry::getRegistryRoot()->setProperty(
         "ItlIwmAWDLActive", sc->sc_awdl.enabled ? 1U : 0U, 32);
@@ -179,7 +182,7 @@ iwm_awdl_publish_diag(struct iwm_softc *sc)
              a.elect_following ? 1U : 0U,
              a.elect_clock_valid ? 1U : 0U,
              iwmAwdlElection.count(iwmAwdlNowUS()),
-             ItlAWDL::dataRateMbps(iwmAwdlDataRate.step),
+             ItlIwmAC8260::awdlRateMbpsForStep(iwmAwdlDataRate.step),
              a.te_starts, a.te_ends, a.te_errors, a.total_recoveries, a.sta_bmiss_pauses,
              a.rx_action, a.rx_data, a.rx_other,
              a.tx_sent, a.tx_ok, a.tx_fail, queued);
@@ -454,6 +457,9 @@ iwm_awdl_setup_context(struct iwm_softc *sc, uint8_t channel)
         }
         a.sta_mimo2 = wantMimo2;
         a.sta_active = true;
+        // Keep ADD_STA at FAT_EN_20MHZ (matches ItlIwx); fixed-rate TX_CMD uses VHT80 directly on 80 MHz PHY #1.
+        iwmAwdlDataRate.top = a.ht_disabled ? ItlAWDL::kLegacyRateTop :
+            ((a.phy_width_80 && a.sta_mimo2 && !a.vht_disabled) ? 14U : 9U);
     }
 
     return 0;
@@ -643,6 +649,9 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     a.te_started_us = 0;
     a.last_te_end_us = 0;
     a.last_data_us = 0;
+    a.bulk_window_us = 0;
+    a.last_bulk_us = 0;
+    a.bulk_frames = 0;
     a.last_tpl_us = 0;
     a.sta_active = false;
     a.sta_mimo2 = false;
@@ -764,7 +773,7 @@ iwm_awdl_tx_frame(struct iwm_softc *sc, mbuf_t m, uint8_t channel, bool useDataR
         return ENXIO;
     }
     struct iwm_tx_ring *ring = &sc->txq[qid];
-    if (!ring->desc || ring->data[ring->cur].m || ring->queued >= 32) {
+    if (!ring->desc || ring->data[ring->cur].m || ring->queued >= 64) {
         mbuf_freem(m);
         return ENOBUFS;
     }
@@ -802,7 +811,8 @@ iwm_awdl_tx_frame(struct iwm_softc *sc, mbuf_t m, uint8_t channel, bool useDataR
     uint32_t rate_n_flags = 0;
     if (trackDataRate) {
         rate_n_flags = ItlIwmAC8260::awdlRateNFlagsForStep(
-            iwmAwdlDataRate.step, tx_ant, !a.ht_disabled, a.sta_mimo2);
+            iwmAwdlDataRate.step, tx_ant, !a.ht_disabled, a.sta_mimo2,
+            a.phy_width_80 && !a.vht_disabled);
     } else {
         uint32_t ant_bit = 1U;
         if (tx_ant & 1U)
@@ -881,8 +891,11 @@ iwm_awdl_tx_frame(struct iwm_softc *sc, mbuf_t m, uint8_t channel, bool useDataR
     IWM_WRITE(sc, IWM_HBUS_TARG_WRPTR, ring->qid << 8 | ring->cur);
     ++ring->queued;
     ++a.tx_sent;
-    if (trackDataRate)
-        a.last_data_us = iwmAwdlNowUS();
+    if (trackDataRate) {
+        const uint64_t txNowUS = iwmAwdlNowUS();
+        a.last_data_us = txNowUS;
+        ItlIwmAC8260::noteAwdlBulkFrame(a.bulk_window_us, a.bulk_frames, a.last_bulk_us, txNowUS);
+    }
     return 0;
 }
 
@@ -909,7 +922,7 @@ iwm_awdl_on_tx_done(struct iwm_softc *sc)
         (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
         return;
     const uint8_t qid = iwmAwdlTxQueueId(sc);
-    if (qid < nitems(sc->txq) && sc->txq[qid].queued < 12 &&
+    if (qid < nitems(sc->txq) && sc->txq[qid].queued < 32 &&
         (itlAWDLTransmitQueued(getController()) > 0 || iwmAwdlMcastRepeats.due(iwmAwdlNowUS()) != nullptr))
         iwm_awdl_drain_tx(sc, iwmAwdlNowUS(), false);
 #else
@@ -1019,7 +1032,7 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
          (iwmAwdlPeerSched.timingUsable(nowUS, true) && iwmAwdlPeerSched.channelAt(nowUS) == a.channel));
 
     auto sendFrameCopy = [&](const uint8_t *raw, size_t copyLen, const uint8_t *unicastOverride) -> bool {
-        if (!raw || copyLen < 24 || copyLen > 2048 || qid >= nitems(sc->txq) || sc->txq[qid].queued >= 31)
+        if (!raw || copyLen < 24 || copyLen > 2048 || qid >= nitems(sc->txq) || sc->txq[qid].queued >= 63)
             return false;
         mbuf_t copy = getController()->allocatePacket(static_cast<uint32_t>(copyLen));
         if (!copy || mbuf_next(copy) || mbuf_maxlen(copy) < copyLen) {
@@ -1037,7 +1050,7 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
     };
 
     // Drain due 64 TU multicast mDNS repeats first so Mac -> iPad discovery hits iPad's AWDL slot.
-    for (int rep = 0; rep < 4 && qid < nitems(sc->txq) && sc->txq[qid].queued < 30; ++rep) {
+    for (int rep = 0; rep < 4 && qid < nitems(sc->txq) && sc->txq[qid].queued < 62; ++rep) {
         ItlAWDL::MulticastRepeat *due = iwmAwdlMcastRepeats.due(nowUS);
         if (!due)
             break;
@@ -1048,7 +1061,7 @@ iwm_awdl_drain_tx(struct iwm_softc *sc, uint64_t nowUS, bool sendSync)
         ItlAWDL::MulticastRepeats::sent(*due, nowUS);
     }
 
-    for (int burst = 0; burst < 16 && qid < nitems(sc->txq) && sc->txq[qid].queued < 31; ++burst) {
+    for (int burst = 0; burst < 32 && qid < nitems(sc->txq) && sc->txq[qid].queued < 63; ++burst) {
         mbuf_t dataPkt = NULL;
         if (itlAWDLBuildTransmit(getController(), &dataPkt) != kIOReturnSuccess || !dataPkt)
             break;
@@ -1147,11 +1160,20 @@ iwm_awdl_time_event_notif(struct iwm_softc *sc, uint32_t uid, uint32_t action)
             iwm_awdl_drain_tx(sc, iwmAwdlNowUS(), true);
     }
     if (action & IWM_TE_V2_NOTIF_HOST_EVENT_END) {
+        const uint64_t endUS = iwmAwdlNowUS();
         a.te_active = false;
         a.te_uid = 0;
         a.te_started_us = 0;
-        a.last_te_end_us = iwmAwdlNowUS();
+        a.last_te_end_us = endUS;
         ++a.te_ends;
+        // During verified bulk transfers only (never discovery), re-arm next TE after an 18 ms STA breather.
+        if (a.consec_errors == 0 && (!a.recover_until_us || endUS >= a.recover_until_us) &&
+            (!a.sta_pause_until_us || endUS >= a.sta_pause_until_us) &&
+            sc->sc_ic.ic_mgt_timer == 0 &&
+            ItlIwmAC8260::isBulkTransferActive(a.last_bulk_us, endUS) &&
+            sc->sc_awdl_to && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+            timeout_add_msec(&sc->sc_awdl_to, 18);
+        }
     }
 }
 
@@ -1231,6 +1253,8 @@ iwm_awdl_rx_observe(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssiDbm)
             sc->sc_awdl.peer_known = true;
             sc->sc_awdl.last_peer_us = nowUS;
             sc->sc_awdl.last_data_us = nowUS;
+            ItlIwmAC8260::noteAwdlBulkFrame(sc->sc_awdl.bulk_window_us, sc->sc_awdl.bulk_frames,
+                                            sc->sc_awdl.last_bulk_us, nowUS);
             iwmAwdlPeerSched.notePeerFrame(nowUS, chanidx > 0 ? static_cast<uint8_t>(chanidx) : 0);
         }
 #if defined(ITL_AWDL_NATIVE)
@@ -1286,24 +1310,27 @@ iwm_awdl_tick(struct iwm_softc *sc)
         return;
     }
     a.recover_until_us = 0;
+#if defined(ITL_AWDL_NATIVE)
+    const bool wantAwdl = itlAWDLSyncOn != 0;
+    const unsigned queuedTxCount = wantAwdl ? itlAWDLTransmitQueued(getController()) : 0U;
+    const bool hasQueuedTx = queuedTxCount > 0U;
+    const bool urgentSync = wantAwdl && (itlAWDLUmiPending != 0 ||
+                                         (itlAWDLTemplateChangeUS != 0 && itlAWDLTemplateChangeUS > a.last_tpl_us));
+#else
+    const bool wantAwdl = false;
+    const unsigned queuedTxCount = 0U;
+    const bool hasQueuedTx = false;
+    const bool urgentSync = false;
+#endif
     const bool dataActive = ItlAWDL::dataRecentlyActive(a.last_data_us != 0, nowUS, a.last_data_us);
+    const bool bulkActive = ItlIwmAC8260::isBulkTransferActive(a.last_bulk_us, nowUS) || queuedTxCount >= 4U;
     const ItlIwmAC8260::AwdlCoexWindow win = ItlIwmAC8260::computeAwdlWindow(
-        staAssociated, a.duration_override_tu, dataActive);
+        staAssociated, a.duration_override_tu, dataActive, bulkActive);
 
     // Yield immediately to scans and association handshakes so 2.4/5 GHz STA never stalls.
     const bool busy = (sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN | IWM_FLAG_TE_ACTIVE)) != 0 ||
                       ic->ic_state == IEEE80211_S_AUTH ||
                       ic->ic_state == IEEE80211_S_ASSOC;
-#if defined(ITL_AWDL_NATIVE)
-    const bool wantAwdl = itlAWDLSyncOn != 0;
-    const bool hasQueuedTx = wantAwdl && itlAWDLTransmitQueued(getController()) > 0;
-    const bool urgentSync = wantAwdl && (itlAWDLUmiPending != 0 ||
-                                         (itlAWDLTemplateChangeUS != 0 && itlAWDLTemplateChangeUS > a.last_tpl_us));
-#else
-    const bool wantAwdl = false;
-    const bool hasQueuedTx = false;
-    const bool urgentSync = false;
-#endif
     const bool mcastDue = iwmAwdlMcastRepeats.due(nowUS) != nullptr;
     const bool mcastPending = mcastDue || iwmAwdlHasPendingMcastRepeat();
 
@@ -1395,7 +1422,7 @@ iwm_awdl_tick(struct iwm_softc *sc)
                 return;
         }
         if (!stepFailed && a.mac_active && a.binding_active &&
-            (aligned.startNow || replyKick || hasQueuedTx || mcastDue || urgentSync)) {
+            (aligned.startNow || bulkActive || replyKick || hasQueuedTx || mcastDue || urgentSync)) {
             if (iwm_awdl_start_listen_te(sc, win.listenDurationTU) != 0)
                 stepFailed = true;
         }
@@ -1470,7 +1497,9 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     iwmAwdlPeerSched.assumeZero = true;
     iwmAwdlPeerSched.reset();
     iwmAwdlDataRate = ItlAWDL::DataRateState {};
-    iwmAwdlDataRate.top = sc->sc_awdl.ht_disabled ? ItlAWDL::kLegacyRateTop : (ItlAWDL::kDataRateSteps - 1U);
+    iwmAwdlDataRate.top = sc->sc_awdl.ht_disabled ? ItlAWDL::kLegacyRateTop :
+        ((sc->sc_awdl.phy_width_80 && !sc->sc_awdl.vht_disabled) ? 14U : 9U);
+    iwmAwdlDataRate.failedStep = iwmAwdlDataRate.top + 1U;
     iwmAwdlMcastRepeats.reset();
 #if defined(ITL_AWDL_NATIVE)
     itlAWDLSetFixedChannel(sc->sc_awdl.channel);
@@ -1502,6 +1531,9 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     sc->sc_awdl.te_started_us = 0;
     sc->sc_awdl.last_te_end_us = 0;
     sc->sc_awdl.last_data_us = 0;
+    sc->sc_awdl.bulk_window_us = 0;
+    sc->sc_awdl.last_bulk_us = 0;
+    sc->sc_awdl.bulk_frames = 0;
     sc->sc_awdl.last_peer_us = 0;
     sc->sc_awdl.last_sync_tx_us = 0;
     sc->sc_awdl.last_tpl_us = 0;

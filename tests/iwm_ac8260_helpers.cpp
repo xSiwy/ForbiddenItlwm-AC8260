@@ -98,12 +98,24 @@ int main()
         const AwdlCoexWindow idle = computeAwdlWindow(false, 0);
         const AwdlCoexWindow assoc = computeAwdlWindow(true, 0);
         const AwdlCoexWindow active = computeAwdlWindow(true, 0, true);
+        const AwdlCoexWindow bulk = computeAwdlWindow(true, 0, true, true);
         assert(idle.listenDurationTU == 48 && idle.tickIntervalMs == 80);
         assert(assoc.listenDurationTU == 24 && assoc.tickIntervalMs == 200);
         assert(active.listenDurationTU == 64 && active.tickIntervalMs == 40);
-        assert(computeAwdlWindow(true, 60, true).listenDurationTU == 60);
+        assert(bulk.listenDurationTU == 80 && bulk.tickIntervalMs == 24);
+        assert(computeAwdlWindow(true, 60, true, true).listenDurationTU == 60);
         assert(computeAwdlWindow(true, 5).listenDurationTU == 24);
         assert(computeAwdlWindow(true, 500).listenDurationTU == 24);
+
+        // Bulk transfer detector ignores sparse discovery mDNS (<16 frames/s) and ramps on real bursts.
+        uint64_t bWin = 0, bLast = 0;
+        uint32_t bCnt = 0;
+        for (uint32_t n = 0; n < 15U; ++n)
+            noteAwdlBulkFrame(bWin, bCnt, bLast, 1000000ULL + n * 10000ULL);
+        assert(!isBulkTransferActive(bLast, 1200000ULL));
+        noteAwdlBulkFrame(bWin, bCnt, bLast, 1200000ULL);
+        assert(isBulkTransferActive(bLast, 2399999ULL));
+        assert(!isBulkTransferActive(bLast, 2400000ULL));
 
         // Adaptive TIME_QUOTA split (out of IWM_MAX_QUOTA = 128) & beacon-miss STA yield.
         const AwdlQuotaSplit qOff = computeAwdlQuota(false, false);
@@ -128,10 +140,18 @@ int main()
         assert(awdlRateNFlagsForStep(4, 0x3, true, true) == ((1U << 8) | 7U | (1U << 14)));   // HT MCS7 65M
         assert(awdlRateNFlagsForStep(5, 0x3, true, true) == ((1U << 8) | 12U | (0x3U << 14))); // HT MCS12 78M 2x2
         assert(awdlRateNFlagsForStep(8, 0x3, true, true) == ((1U << 8) | 15U | (0x3U << 14))); // HT MCS15 130M 2x2
+        assert(awdlRateNFlagsForStep(9, 0x3, true, true) == ((1U << 8) | (1U << 13) | 15U | (0x3U << 14))); // HT20 SGI 144M
+        // VHT80 2x2 MIMO steps 10..14 (351..866 Mbps) when 80 MHz PHY is active; capped at 144M when VHT80 disabled.
+        assert(awdlRateNFlagsForStep(10, 0x3, true, true, true) == ((1U << 26) | (2U << 11) | (1U << 4) | 4U | (0x3U << 14)));
+        assert(awdlRateNFlagsForStep(12, 0x3, true, true, true) == ((1U << 26) | (2U << 11) | (1U << 4) | 7U | (0x3U << 14)));
+        assert(awdlRateNFlagsForStep(14, 0x3, true, true, true) == ((1U << 26) | (2U << 11) | (1U << 13) | (1U << 4) | 9U | (0x3U << 14)));
+        assert(awdlRateNFlagsForStep(14, 0x3, true, true, false) == ((1U << 8) | (1U << 13) | 15U | (0x3U << 14)));
+        assert(awdlRateMbpsForStep(8) == 130U && awdlRateMbpsForStep(9) == 144U &&
+               awdlRateMbpsForStep(10) == 351U && awdlRateMbpsForStep(12) == 585U && awdlRateMbpsForStep(14) == 866U);
         // HT disabled caps at 54M OFDM; SISO or single-antenna caps HT at MCS7 (65M).
-        assert(awdlRateNFlagsForStep(8, 0x3, false, true) == (3U | (1U << 14)));
-        assert(awdlRateNFlagsForStep(8, 0x3, true, false) == ((1U << 8) | 7U | (1U << 14)));
-        assert(awdlRateNFlagsForStep(8, 0x1, true, true) == ((1U << 8) | 7U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(14, 0x3, false, true, true) == (3U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(14, 0x3, true, false, true) == ((1U << 8) | 7U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(14, 0x1, true, true, true) == ((1U << 8) | 7U | (1U << 14)));
 
         // Phase-locked AW tick alignment.
         const AwdlAlignedTick noPeer = computeAlignedTick(false, false, 50000, 20000, 80, 120);
