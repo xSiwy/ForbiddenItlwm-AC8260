@@ -159,11 +159,13 @@ struct AwdlCoexWindow {
     uint32_t tickIntervalMs;
 };
 
-// Encodes Intel 8000-series (hal_iwm) rate_n_flags for unicast AWDL Data frames following
-// ItlAWDL::DataRateState steps (0..3: legacy OFDM 12/24/36/54 Mbps; 4: HT20 MCS 7 65 Mbps;
-// 5..8: HT20 2x2 MIMO MCS 12..15 78/104/117/130 Mbps). Keeps Action/Sync/Multicast at 6 Mbps.
+// Encodes Intel 8000-series (hal_iwm) rate_n_flags for unicast AWDL Data frames:
+// 0..3: legacy OFDM 12/24/36/54 Mbps; 4: HT20 MCS 7 65 Mbps;
+// 5..8: HT20 2x2 MIMO MCS 12..15 78/104/117/130 Mbps;
+// 9..13: VHT80 2x2 MIMO LGI MCS 4/6/7/8/9 (351/526/585/702/780 Mbps) when PHY & STA are 80 MHz.
 inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
-                                      bool allowHt, bool allowMimo2)
+                                      bool allowHt, bool allowMimo2,
+                                      bool allowVht80 = false)
 {
     uint32_t singleAnt = 1U;
     if (validTxAntMask & 1U)
@@ -176,8 +178,10 @@ inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
     const bool hasDualAnt = (validTxAntMask & 0x3U) == 0x3U;
     if (!allowHt && step > 3U)
         step = 3U;
-    if (step > 8U)
+    if ((!allowVht80 || !allowMimo2 || !hasDualAnt) && step > 8U)
         step = 8U;
+    if (step > 13U)
+        step = 13U;
 
     // Legacy OFDM PLCP codes from itlwm/hal_iwm/rs.h (12M=5, 24M=9, 36M=11, 54M=3).
     static const uint32_t kOfdmPlcp[4] = {5U, 9U, 11U, 3U};
@@ -187,13 +191,27 @@ inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
     // HT 20 MHz (RATE_MCS_HT_MSK = 1 << 8, RATE_MCS_CHAN_WIDTH_20 = 0).
     if (step == 4U || !allowMimo2 || !hasDualAnt)
         return (1U << 8) | 7U | (singleAnt << 14); // HT SISO MCS 7 (65 Mbps)
+    if (step <= 8U) {
+        const uint32_t mcs = step + 7U; // steps 5..8 -> HT MIMO2 MCS 12..15 (78..130 Mbps)
+        return (1U << 8) | mcs | (0x3U << 14);
+    }
 
-    const uint32_t mcs = step + 7U; // steps 5..8 -> HT MIMO2 MCS 12..15 (78..130 Mbps)
-    return (1U << 8) | mcs | (0x3U << 14);
+    // VHT 80 MHz 2x2 MIMO LGI (RATE_MCS_VHT_MSK=1<<26, CHAN_WIDTH_80=2<<11, NSS2=1<<4, ANT_AB=3<<14).
+    static const uint32_t kVht80Mcs[5] = {4U, 6U, 7U, 8U, 9U};
+    return (1U << 26) | (2U << 11) | (1U << 4) | kVht80Mcs[step - 9U] | (0x3U << 14);
+}
+
+inline unsigned awdlRateMbpsForStep(unsigned step)
+{
+    static const unsigned kMbps[14] = {
+        12U, 24U, 36U, 54U, 65U, 78U, 104U, 117U, 130U,
+        351U, 526U, 585U, 702U, 780U
+    };
+    return kMbps[step > 13U ? 13U : step];
 }
 
 // Conservative time-sharing budget so 2.4/5 GHz STA throughput stays responsive while P2P_DEV
-// time-events listen on the AWDL social channel; widens to 64 TU during active file transfer.
+// time-events listen on the AWDL social channel; widens to 96 TU during active file transfer.
 inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDurationTU,
                                         bool dataActive = false)
 {
@@ -201,11 +219,11 @@ inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDur
     if (overrideDurationTU >= 16 && overrideDurationTU <= 100) {
         w.listenDurationTU = overrideDurationTU;
     } else if (dataActive) {
-        w.listenDurationTU = 64;
+        w.listenDurationTU = 96;
     } else {
         w.listenDurationTU = staAssociated ? 32 : 48;
     }
-    w.tickIntervalMs = dataActive ? 40 : (staAssociated ? 120 : 80);
+    w.tickIntervalMs = dataActive ? 24 : (staAssociated ? 120 : 80);
     return w;
 }
 
