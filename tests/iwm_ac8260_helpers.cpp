@@ -218,6 +218,29 @@ int main()
         assert(shouldKickReplyTe(txWait));
     }
 
-    puts("ItlIwmHelpers (AC 8260): MAC in-place, leave-BSS, AWDL coex, TE watchdog/kick & classifiers: passed");
+    // Self-healing error backoff and bounded recovery cooldown.
+    {
+        const AwdlErrorAction e0 = computeAwdlErrorAction(0, 0);
+        assert(!e0.teardown && !e0.disable && e0.delayMs == 0U);
+        const AwdlErrorAction e1 = computeAwdlErrorAction(1, 0);
+        const AwdlErrorAction e2 = computeAwdlErrorAction(2, 0);
+        const AwdlErrorAction e3 = computeAwdlErrorAction(3, 0);
+        const AwdlErrorAction e4 = computeAwdlErrorAction(4, 0);
+        assert(!e1.teardown && !e1.disable && e1.delayMs == 250U);
+        assert(!e2.teardown && !e2.disable && e2.delayMs == 500U);
+        assert(!e3.teardown && !e3.disable && e3.delayMs == 1000U);
+        assert(!e4.teardown && !e4.disable && e4.delayMs == 2000U);
+
+        const AwdlErrorAction r0 = computeAwdlErrorAction(5, 0);
+        const AwdlErrorAction r2 = computeAwdlErrorAction(5, 2);
+        const AwdlErrorAction r4 = computeAwdlErrorAction(5, 4);
+        const AwdlErrorAction r8 = computeAwdlErrorAction(5, 8);
+        assert(r0.teardown && !r0.disable && r0.delayMs == 5000U);
+        assert(r2.teardown && !r2.disable && r2.delayMs == 15000U);
+        assert(r4.teardown && !r4.disable && r4.delayMs == 30000U);
+        assert(r8.teardown && r8.disable && r8.delayMs == 0U);
+    }
+
+    puts("ItlIwmHelpers (AC 8260): MAC in-place, leave-BSS, AWDL coex, TE watchdog/kick, error recovery & classifiers: passed");
     return 0;
 }

@@ -127,7 +127,8 @@ iwm_awdl_init_flags(struct iwm_softc *sc)
     const bool buildOk = false;
 #endif
 
-    sc->sc_awdl.enabled = ItlIwmAC8260::isAwdlCoexEnabled(hasOptIn, hasIwmOff, hasGlobalOff, buildOk);
+    sc->sc_awdl.configured_enabled = ItlIwmAC8260::isAwdlCoexEnabled(hasOptIn, hasIwmOff, hasGlobalOff, buildOk);
+    sc->sc_awdl.enabled = sc->sc_awdl.configured_enabled;
     sc->sc_awdl.mac_id = IWM_AWDL_MAC_ID;
     sc->sc_awdl.mac_color = 0;
     sc->sc_awdl.phy_id = IWM_AWDL_PHY_ID;
@@ -162,7 +163,7 @@ iwm_awdl_publish_diag(struct iwm_softc *sc)
     const int queued = (qid < nitems(sc->txq)) ? sc->txq[qid].queued : -1;
     char buf[256];
     snprintf(buf, sizeof(buf),
-             "%s ch=%u w=%u(%u) mac=%u ls=%u bind=%u sta=%u qt=%u txq=%u addr=%u peer=%u el=%u/%u/%u r=%uM te=%u/%u err=%u rxA=%u rxD=%u rxO=%u tx=%u/%u/%u q=%d",
+             "%s ch=%u w=%u(%u) mac=%u ls=%u bind=%u sta=%u qt=%u txq=%u addr=%u peer=%u el=%u/%u/%u r=%uM te=%u/%u err=%u rec=%u rxA=%u rxD=%u rxO=%u tx=%u/%u/%u q=%d",
              a.enabled ? "on" : "off",
              static_cast<unsigned>(a.channel),
              a.phy_width_80 ? 80U : 20U,
@@ -179,7 +180,7 @@ iwm_awdl_publish_diag(struct iwm_softc *sc)
              a.elect_clock_valid ? 1U : 0U,
              iwmAwdlElection.count(iwmAwdlNowUS()),
              ItlAWDL::dataRateMbps(iwmAwdlDataRate.step),
-             a.te_starts, a.te_ends, a.te_errors,
+             a.te_starts, a.te_ends, a.te_errors, a.total_recoveries,
              a.rx_action, a.rx_data, a.rx_other,
              a.tx_sent, a.tx_ok, a.tx_fail, queued);
     IORegistryEntry::getRegistryRoot()->setProperty("ItlIwmAWDLState", buf);
@@ -613,10 +614,12 @@ iwm_awdl_teardown_context(struct iwm_softc *sc)
     a.sta_mimo2 = false;
     a.quota_wanted = false;
     a.quota_active = false;
+    a.quota_failed = false;
     a.txq_active = false;
     a.binding_active = false;
     a.listener_active = false;
     a.mac_active = false;
+    a.addr_applied = false;
     memset(a.tx_is_udata, 0, sizeof(a.tx_is_udata));
 }
 
@@ -1042,7 +1045,8 @@ iwm_awdl_kick_reply_te(struct iwm_softc *sc, uint64_t nowUS)
 {
 #if defined(ITL_AWDL_NATIVE)
     struct iwm_awdl_state &a = sc->sc_awdl;
-    if (!a.enabled || !itlAWDLSyncOn || !sc->sc_awdl_to)
+    if (!a.enabled || !itlAWDLSyncOn || !sc->sc_awdl_to ||
+        a.consec_errors > 0 || (a.recover_until_us && nowUS < a.recover_until_us))
         return;
     struct ieee80211com *ic = &sc->sc_ic;
     ItlIwmAC8260::ReplyTeKickInput in {};
@@ -1094,6 +1098,10 @@ iwm_awdl_time_event_notif(struct iwm_softc *sc, uint32_t uid, uint32_t action)
 
     if (action & IWM_TE_V2_NOTIF_HOST_EVENT_START) {
         ++a.te_starts;
+        if (a.recoveries > 0 && ++a.te_ok_since_rec >= 64U) {
+            a.recoveries = 0;
+            a.te_ok_since_rec = 0;
+        }
         if (!(action & IWM_TE_V2_NOTIF_HOST_EVENT_END))
             iwm_awdl_drain_tx(sc, iwmAwdlNowUS(), true);
     }
@@ -1229,6 +1237,14 @@ iwm_awdl_tick(struct iwm_softc *sc)
     struct ieee80211com *ic = &sc->sc_ic;
     const bool staAssociated = ic->ic_state == IEEE80211_S_RUN;
     const uint64_t nowUS = iwmAwdlNowUS();
+    if (a.recover_until_us && nowUS < a.recover_until_us) {
+        const uint64_t remMs = (a.recover_until_us - nowUS + 999ULL) / 1000ULL;
+        const int waitMs = remMs > 5000ULL ? 5000 : (remMs < 50ULL ? 50 : static_cast<int>(remMs));
+        if (sc->sc_awdl_to && !(sc->sc_flags & IWM_FLAG_SHUTDOWN))
+            timeout_add_msec(&sc->sc_awdl_to, waitMs);
+        return;
+    }
+    a.recover_until_us = 0;
     const bool dataActive = ItlAWDL::dataRecentlyActive(a.last_data_us != 0, nowUS, a.last_data_us);
     const ItlIwmAC8260::AwdlCoexWindow win = ItlIwmAC8260::computeAwdlWindow(
         staAssociated, a.duration_override_tu, dataActive);
@@ -1271,8 +1287,12 @@ iwm_awdl_tick(struct iwm_softc *sc)
     // Keep awdl0 Skywalk TX completion queue drained even while waiting for a Time Event or scan.
     (void)itlAWDLServiceTransmit(getController());
 #endif
-    if (ItlIwmAC8260::isTeStuck(a.te_active, a.te_started_us, nowUS))
+    const bool unstuck = ItlIwmAC8260::isTeStuck(a.te_active, a.te_started_us, nowUS);
+    if (unstuck) {
         iwm_awdl_stop_listen_te(sc);
+        if (nextTickMs < 120U)
+            nextTickMs = 120U;
+    }
 
     if ((!wantAwdl || !staAssociated) && a.quota_active) {
         iwm_awdl_sync_quota(sc, false);
@@ -1280,7 +1300,7 @@ iwm_awdl_tick(struct iwm_softc *sc)
             return;
     }
 
-    if (!busy && wantAwdl && !a.te_active) {
+    if (!busy && wantAwdl && !a.te_active && !unstuck) {
         bool stepFailed = false;
         if (!a.mac_active || !a.binding_active || !a.sta_active || !a.txq_active) {
             if (iwm_awdl_setup_context(sc, a.channel) != 0)
@@ -1310,14 +1330,31 @@ iwm_awdl_tick(struct iwm_softc *sc)
         if (generation != sc->sc_generation || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
             return;
         if (stepFailed) {
-            if (++a.consec_errors >= kIwmAwdlMaxConsecErrors) {
-                XYLog("%s: AWDL coex disabled after %u consecutive firmware errors\n",
-                      DEVNAME(sc), static_cast<unsigned>(a.consec_errors));
+            const ItlIwmAC8260::AwdlErrorAction act =
+                ItlIwmAC8260::computeAwdlErrorAction(++a.consec_errors, a.recoveries, kIwmAwdlMaxConsecErrors);
+            if (act.disable) {
+                XYLog("%s: AWDL coex disabled after %u recovery cycles\n",
+                      DEVNAME(sc), static_cast<unsigned>(a.recoveries));
                 a.enabled = false;
                 iwm_awdl_teardown_context(sc);
                 iwm_awdl_publish_diag(sc);
                 return;
             }
+            if (act.teardown) {
+                ++a.recoveries;
+                ++a.total_recoveries;
+                a.te_ok_since_rec = 0;
+                a.consec_errors = 0;
+                XYLog("%s: AWDL coex transient errors; tearing down context for %u ms recovery #%u\n",
+                      DEVNAME(sc), static_cast<unsigned>(act.delayMs), static_cast<unsigned>(a.total_recoveries));
+                iwm_awdl_teardown_context(sc);
+                a.recover_until_us = iwmAwdlNowUS() + static_cast<uint64_t>(act.delayMs) * 1000ULL;
+                iwm_awdl_publish_diag(sc);
+                if (sc->sc_awdl_to && !(sc->sc_flags & IWM_FLAG_SHUTDOWN))
+                    timeout_add_msec(&sc->sc_awdl_to, static_cast<int>(act.delayMs));
+                return;
+            }
+            nextTickMs = act.delayMs;
         } else {
             a.consec_errors = 0;
         }
@@ -1346,6 +1383,8 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
         return;
     }
     iwm_awdl_init_flags(sc);
+    // Re-arm AWDL after firmware reload / Wi-Fi toggle if boot-args enabled it.
+    sc->sc_awdl.enabled = sc->sc_awdl.configured_enabled;
     if (!sc->sc_awdl.enabled)
         return;
 
@@ -1390,10 +1429,13 @@ iwm_awdl_on_hw_up(struct iwm_softc *sc)
     sc->sc_awdl.last_peer_us = 0;
     sc->sc_awdl.last_sync_tx_us = 0;
     sc->sc_awdl.last_tpl_us = 0;
+    sc->sc_awdl.recover_until_us = 0;
     sc->sc_awdl.te_uid = 0;
     sc->sc_awdl.early_te_uid = 0;
     sc->sc_awdl.early_te_action = 0;
     sc->sc_awdl.consec_errors = 0;
+    sc->sc_awdl.recoveries = 0;
+    sc->sc_awdl.te_ok_since_rec = 0;
     memset(sc->sc_awdl.tx_is_udata, 0, sizeof(sc->sc_awdl.tx_is_udata));
 
     if (sc->sc_awdl_to)
