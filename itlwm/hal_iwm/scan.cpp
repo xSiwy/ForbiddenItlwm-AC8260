@@ -1038,6 +1038,8 @@ iwm_scan(struct iwm_softc *sc)
     // stayed set until the next firmware stop, and the WCL scan path refused every macOS scan as busy, so Wi-Fi
     // never reconnected until it was turned off and on.
     ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+    if (sc->sc_awdl.te_active)
+        iwm_awdl_stop_listen_te(sc);
     
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN))
         err = iwm_umac_scan(sc, 0);
@@ -1088,6 +1090,8 @@ iwm_bgscan(struct ieee80211com *ic)
 #endif
     if (sc->sc_flags & IWM_FLAG_SCANNING)
         return 0;
+    if (sc->sc_awdl.te_active)
+        that->iwm_awdl_stop_listen_te(sc);
     
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN))
         err = that->iwm_umac_scan(sc, 1);
@@ -1199,6 +1203,8 @@ submitNativeScan()
     const int generation = sc->sc_generation;
     nativeScan.submitted = true;
     const bool connected = sc->sc_ic.ic_state == IEEE80211_S_RUN;
+    if (sc->sc_awdl.te_active)
+        iwm_awdl_stop_listen_te(sc);
     sc->sc_flags |= connected ? IWM_FLAG_BGSCAN : IWM_FLAG_SCANNING;
     nativeScanSubmitting = true;
     const int error = iwm_umac_scan_owned(sc, connected ? 1 : 0, true);

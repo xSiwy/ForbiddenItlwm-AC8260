@@ -114,21 +114,26 @@ struct ReplyTeKickInput {
     uint64_t nowUS;
     uint64_t lastTeEndUS;
     uint64_t lastSyncTxUS;
+    bool staAssociated;
+    bool urgentSync;
 };
 
 // Decides whether a peer frame received outside an active TE should schedule a 1 ms reply TE
-// while preserving STA airtime (16 ms cooldown when awdl0 has queued TX, 48 ms otherwise).
+// while preserving STA airtime: fast 16 ms during active TX/urgent sync, calm 180 ms when STA is
+// associated and AWDL is idle so peer PSF beacons never starve AP beacons.
 inline bool shouldKickReplyTe(const ReplyTeKickInput &in)
 {
     if (!in.fromPeer || in.teActive || in.tePending || in.kickPending ||
         !in.macActive || !in.bindingActive || in.radioBusy)
         return false;
-    const uint64_t cooldownUS = in.hasQueuedTx ? 16000ULL : 48000ULL;
+    const bool urgent = in.hasQueuedTx || in.urgentSync;
+    const uint64_t cooldownUS = urgent ? 16000ULL : (in.staAssociated ? 180000ULL : 48000ULL);
     if (in.lastTeEndUS > 0 && in.nowUS >= in.lastTeEndUS && (in.nowUS - in.lastTeEndUS) < cooldownUS)
         return false;
-    if (in.hasQueuedTx)
+    if (urgent)
         return true;
-    return !in.lastSyncTxUS || in.nowUS < in.lastSyncTxUS || (in.nowUS - in.lastSyncTxUS) >= 14000ULL;
+    const uint64_t syncGapUS = in.staAssociated ? 120000ULL : 14000ULL;
+    return !in.lastSyncTxUS || in.nowUS < in.lastSyncTxUS || (in.nowUS - in.lastSyncTxUS) >= syncGapUS;
 }
 
 // Validates and chooses an AWDL social channel (6 on 2.4 GHz, 44 or 149 on 5 GHz).
@@ -159,13 +164,11 @@ struct AwdlCoexWindow {
     uint32_t tickIntervalMs;
 };
 
-// Encodes Intel 8000-series (hal_iwm) rate_n_flags for unicast AWDL Data frames:
-// 0..3: legacy OFDM 12/24/36/54 Mbps; 4: HT20 MCS 7 65 Mbps;
-// 5..8: HT20 2x2 MIMO MCS 12..15 78/104/117/130 Mbps;
-// 9..13: VHT80 2x2 MIMO LGI MCS 4/6/7/8/9 (351/526/585/702/780 Mbps) when PHY & STA are 80 MHz.
+// Encodes Intel 8000-series (hal_iwm) rate_n_flags for unicast AWDL Data frames following
+// ItlAWDL::DataRateState steps (0..3: legacy OFDM 12/24/36/54 Mbps; 4: HT20 MCS 7 65 Mbps;
+// 5..8: HT20 2x2 MIMO MCS 12..15 78/104/117/130 Mbps). Keeps Action/Sync/Multicast at 6 Mbps.
 inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
-                                      bool allowHt, bool allowMimo2,
-                                      bool allowVht80 = false)
+                                      bool allowHt, bool allowMimo2)
 {
     uint32_t singleAnt = 1U;
     if (validTxAntMask & 1U)
@@ -178,10 +181,8 @@ inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
     const bool hasDualAnt = (validTxAntMask & 0x3U) == 0x3U;
     if (!allowHt && step > 3U)
         step = 3U;
-    if ((!allowVht80 || !allowMimo2 || !hasDualAnt) && step > 8U)
+    if (step > 8U)
         step = 8U;
-    if (step > 13U)
-        step = 13U;
 
     // Legacy OFDM PLCP codes from itlwm/hal_iwm/rs.h (12M=5, 24M=9, 36M=11, 54M=3).
     static const uint32_t kOfdmPlcp[4] = {5U, 9U, 11U, 3U};
@@ -191,27 +192,13 @@ inline uint32_t awdlRateNFlagsForStep(unsigned step, uint8_t validTxAntMask,
     // HT 20 MHz (RATE_MCS_HT_MSK = 1 << 8, RATE_MCS_CHAN_WIDTH_20 = 0).
     if (step == 4U || !allowMimo2 || !hasDualAnt)
         return (1U << 8) | 7U | (singleAnt << 14); // HT SISO MCS 7 (65 Mbps)
-    if (step <= 8U) {
-        const uint32_t mcs = step + 7U; // steps 5..8 -> HT MIMO2 MCS 12..15 (78..130 Mbps)
-        return (1U << 8) | mcs | (0x3U << 14);
-    }
 
-    // VHT 80 MHz 2x2 MIMO LGI (RATE_MCS_VHT_MSK=1<<26, CHAN_WIDTH_80=2<<11, NSS2=1<<4, ANT_AB=3<<14).
-    static const uint32_t kVht80Mcs[5] = {4U, 6U, 7U, 8U, 9U};
-    return (1U << 26) | (2U << 11) | (1U << 4) | kVht80Mcs[step - 9U] | (0x3U << 14);
+    const uint32_t mcs = step + 7U; // steps 5..8 -> HT MIMO2 MCS 12..15 (78..130 Mbps)
+    return (1U << 8) | mcs | (0x3U << 14);
 }
 
-inline unsigned awdlRateMbpsForStep(unsigned step)
-{
-    static const unsigned kMbps[14] = {
-        12U, 24U, 36U, 54U, 65U, 78U, 104U, 117U, 130U,
-        351U, 526U, 585U, 702U, 780U
-    };
-    return kMbps[step > 13U ? 13U : step];
-}
-
-// Conservative time-sharing budget so 2.4/5 GHz STA throughput stays responsive while P2P_DEV
-// time-events listen on the AWDL social channel; widens to 96 TU during active file transfer.
+// Conservative time-sharing budget so 2.4/5 GHz STA stays beacon-locked while idle (24 TU / 200 ms)
+// and widens to 64 TU / 40 ms only during active AirDrop transfers.
 inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDurationTU,
                                         bool dataActive = false)
 {
@@ -219,12 +206,38 @@ inline AwdlCoexWindow computeAwdlWindow(bool staAssociated, uint32_t overrideDur
     if (overrideDurationTU >= 16 && overrideDurationTU <= 100) {
         w.listenDurationTU = overrideDurationTU;
     } else if (dataActive) {
-        w.listenDurationTU = 96;
+        w.listenDurationTU = 64;
     } else {
-        w.listenDurationTU = staAssociated ? 32 : 48;
+        w.listenDurationTU = staAssociated ? 24 : 48;
     }
-    w.tickIntervalMs = dataActive ? 24 : (staAssociated ? 120 : 80);
+    w.tickIntervalMs = dataActive ? 40 : (staAssociated ? 200 : 80);
     return w;
+}
+
+struct AwdlQuotaSplit {
+    uint32_t staQuota;
+    uint32_t awdlQuota;
+    uint32_t awdlMaxDurationTU;
+};
+
+// Static TIME_QUOTA split (out of IWM_MAX_QUOTA = 128) for non-DYNAMIC_QUOTA firmware (iwm-8000C-36).
+// Keeps ~81% STA airtime and caps off-channel residency at 32 TU while idle, expanding to 50/50
+// (64 TU cap) only during active AirDrop transfers so AP beacons stay reliable.
+inline AwdlQuotaSplit computeAwdlQuota(bool awdlActive, bool dataActive, bool noMaxDur = false)
+{
+    if (!awdlActive)
+        return {128U, 0U, 0U};
+    if (dataActive)
+        return {64U, 64U, noMaxDur ? 0U : 64U};
+    return {104U, 24U, noMaxDur ? 0U : 32U};
+}
+
+// Yields radio back to STA on consecutive missed beacons before net80211 drops the association.
+inline uint64_t awdlBmissPauseUS(uint32_t missed, uint32_t bmissThres)
+{
+    if (missed < 3U)
+        return 0ULL;
+    return missed > bmissThres ? 5000000ULL : 2000000ULL;
 }
 
 struct AwdlAlignedTick {

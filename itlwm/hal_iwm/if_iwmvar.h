@@ -513,7 +513,6 @@ struct iwm_ba_task_data {
 #define IWM_AWDL_LISTENER_MAC_ID 2
 #define IWM_AWDL_PHY_ID 1
 #define IWM_AWDL_STA_ID IWM_MONITOR_STA_ID
-#define IWM_AWDL_PEER_STA_ID 3
 
 struct iwm_awdl_state {
     bool configured_enabled;
@@ -524,15 +523,11 @@ struct iwm_awdl_state {
     bool binding_active;
     bool sta_active;
     bool sta_mimo2;
-    bool sta_fat80;
     bool ht_disabled;
-    bool vht_disabled;
-    bool ba_rx_disabled;
-    bool ba_rx_failed;
-    bool ba_peer_added;
-    bool listener_promisc_off;
     bool quota_wanted;
     bool quota_active;
+    bool quota_high;
+    bool quota_nodur;
     bool quota_failed;
     bool txq_active;
     bool te_active;
@@ -550,21 +545,11 @@ struct iwm_awdl_state {
     uint8_t consec_errors;
     uint8_t recoveries;
     uint8_t te_ok_since_rec;
-    uint8_t ba_rx_tids;
-    uint8_t ba_rx_teardown_tids;
-    uint8_t ba_rx_tokens[8];
-    uint8_t ba_peer_addr[6];
-    uint8_t ba_ans_buf[36];
-    uint8_t ba_ans_len;
     uint8_t awdl_addr[6];
     uint8_t last_peer_addr[6];
     uint16_t mac_id;
     uint16_t mac_color;
     uint16_t phy_id;
-    uint16_t ba_seq;
-    uint32_t ba_rx_reqs;
-    uint32_t ba_rx_sessions;
-    uint32_t ba_rx_answers;
     uint32_t te_uid;
     uint32_t early_te_uid;
     uint32_t early_te_action;
@@ -572,6 +557,7 @@ struct iwm_awdl_state {
     uint32_t te_ends;
     uint32_t te_errors;
     uint32_t total_recoveries;
+    uint32_t sta_bmiss_pauses;
     uint32_t tick_count;
     uint32_t rx_action;
     uint32_t rx_data;
@@ -586,8 +572,8 @@ struct iwm_awdl_state {
     uint64_t last_peer_us;
     uint64_t last_sync_tx_us;
     uint64_t last_tpl_us;
-    uint64_t ba_peer_last_us;
     uint64_t recover_until_us;
+    uint64_t sta_pause_until_us;
     uint8_t tx_is_udata[IWM_TX_RING_COUNT];
     uint8_t rx_data_buf[2052];
 };

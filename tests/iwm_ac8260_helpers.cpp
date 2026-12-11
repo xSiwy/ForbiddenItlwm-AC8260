@@ -99,13 +99,28 @@ int main()
         const AwdlCoexWindow assoc = computeAwdlWindow(true, 0);
         const AwdlCoexWindow active = computeAwdlWindow(true, 0, true);
         assert(idle.listenDurationTU == 48 && idle.tickIntervalMs == 80);
-        assert(assoc.listenDurationTU == 32 && assoc.tickIntervalMs == 120);
-        assert(active.listenDurationTU == 96 && active.tickIntervalMs == 24);
+        assert(assoc.listenDurationTU == 24 && assoc.tickIntervalMs == 200);
+        assert(active.listenDurationTU == 64 && active.tickIntervalMs == 40);
         assert(computeAwdlWindow(true, 60, true).listenDurationTU == 60);
-        assert(computeAwdlWindow(true, 5).listenDurationTU == 32);
-        assert(computeAwdlWindow(true, 500).listenDurationTU == 32);
+        assert(computeAwdlWindow(true, 5).listenDurationTU == 24);
+        assert(computeAwdlWindow(true, 500).listenDurationTU == 24);
 
-        // Adaptive unicast data rate_n_flags encoding (12..54M OFDM, 65M HT SISO, 78..130M HT MIMO2, 351..780M VHT80 MIMO2).
+        // Adaptive TIME_QUOTA split (out of IWM_MAX_QUOTA = 128) & beacon-miss STA yield.
+        const AwdlQuotaSplit qOff = computeAwdlQuota(false, false);
+        const AwdlQuotaSplit qIdle = computeAwdlQuota(true, false);
+        const AwdlQuotaSplit qData = computeAwdlQuota(true, true);
+        const AwdlQuotaSplit qNoDur = computeAwdlQuota(true, false, true);
+        assert(qOff.staQuota == 128U && qOff.awdlQuota == 0U && qOff.awdlMaxDurationTU == 0U);
+        assert(qIdle.staQuota == 104U && qIdle.awdlQuota == 24U && qIdle.staQuota + qIdle.awdlQuota == 128U && qIdle.awdlMaxDurationTU == 32U);
+        assert(qData.staQuota == 64U && qData.awdlQuota == 64U && qData.staQuota + qData.awdlQuota == 128U && qData.awdlMaxDurationTU == 64U);
+        assert(qNoDur.staQuota == 104U && qNoDur.awdlQuota == 24U && qNoDur.awdlMaxDurationTU == 0U);
+        assert(awdlBmissPauseUS(0, 7) == 0ULL);
+        assert(awdlBmissPauseUS(2, 7) == 0ULL);
+        assert(awdlBmissPauseUS(3, 7) == 2000000ULL);
+        assert(awdlBmissPauseUS(7, 7) == 2000000ULL);
+        assert(awdlBmissPauseUS(8, 7) == 5000000ULL);
+
+        // Adaptive unicast data rate_n_flags encoding (12..54M OFDM, 65M HT SISO, 78..130M HT MIMO2).
         assert(awdlRateNFlagsForStep(0, 0x3, true, true) == (5U | (1U << 14)));          // 12M Ant A
         assert(awdlRateNFlagsForStep(1, 0x3, true, true) == (9U | (1U << 14)));          // 24M Ant A
         assert(awdlRateNFlagsForStep(2, 0x2, true, true) == (11U | (2U << 14)));         // 36M Ant B
@@ -113,16 +128,10 @@ int main()
         assert(awdlRateNFlagsForStep(4, 0x3, true, true) == ((1U << 8) | 7U | (1U << 14)));   // HT MCS7 65M
         assert(awdlRateNFlagsForStep(5, 0x3, true, true) == ((1U << 8) | 12U | (0x3U << 14))); // HT MCS12 78M 2x2
         assert(awdlRateNFlagsForStep(8, 0x3, true, true) == ((1U << 8) | 15U | (0x3U << 14))); // HT MCS15 130M 2x2
-        // VHT80 2x2 LGI steps 9..13 (MCS 4/6/7/8/9) when allowVht80 is enabled; otherwise capped at HT MCS15.
-        assert(awdlRateNFlagsForStep(9, 0x3, true, true, false) == ((1U << 8) | 15U | (0x3U << 14)));
-        assert(awdlRateNFlagsForStep(9, 0x3, true, true, true) == ((1U << 26) | (2U << 11) | (1U << 4) | 4U | (0x3U << 14)));
-        assert(awdlRateNFlagsForStep(11, 0x3, true, true, true) == ((1U << 26) | (2U << 11) | (1U << 4) | 7U | (0x3U << 14)));
-        assert(awdlRateNFlagsForStep(13, 0x3, true, true, true) == ((1U << 26) | (2U << 11) | (1U << 4) | 9U | (0x3U << 14)));
-        assert(awdlRateMbpsForStep(8) == 130U && awdlRateMbpsForStep(9) == 351U && awdlRateMbpsForStep(13) == 780U);
         // HT disabled caps at 54M OFDM; SISO or single-antenna caps HT at MCS7 (65M).
-        assert(awdlRateNFlagsForStep(13, 0x3, false, true, true) == (3U | (1U << 14)));
-        assert(awdlRateNFlagsForStep(13, 0x3, true, false, true) == ((1U << 8) | 7U | (1U << 14)));
-        assert(awdlRateNFlagsForStep(13, 0x1, true, true, true) == ((1U << 8) | 7U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(8, 0x3, false, true) == (3U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(8, 0x3, true, false) == ((1U << 8) | 7U | (1U << 14)));
+        assert(awdlRateNFlagsForStep(8, 0x1, true, true) == ((1U << 8) | 7U | (1U << 14)));
 
         // Phase-locked AW tick alignment.
         const AwdlAlignedTick noPeer = computeAlignedTick(false, false, 50000, 20000, 80, 120);
@@ -193,7 +202,7 @@ int main()
 
     // Fast reply TE kick when peer frame arrives outside an active TE, with STA cooldown protection.
     {
-        ReplyTeKickInput base = {true, false, false, false, true, true, false, false, 100000ULL, 0ULL, 0ULL};
+        ReplyTeKickInput base = {true, false, false, false, true, true, false, false, 100000ULL, 0ULL, 0ULL, true, false};
         assert(shouldKickReplyTe(base));
 
         ReplyTeKickInput blocked = base;
@@ -203,15 +212,33 @@ int main()
         blocked = base; blocked.kickPending = true; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
         blocked = base; blocked.radioBusy = true; blocked.hasQueuedTx = true; assert(!shouldKickReplyTe(blocked));
 
-        // Idle sync reply requires 48 ms STA cooldown after TE end and 14 ms sync spacing.
+        // Idle sync reply while STA is associated waits 180 ms after TE end and 120 ms between syncs.
         ReplyTeKickInput syncWait = base;
         syncWait.lastTeEndUS = 100000ULL;
-        syncWait.nowUS = 140000ULL;
+        syncWait.nowUS = 250000ULL;
         assert(!shouldKickReplyTe(syncWait));
-        syncWait.nowUS = 148000ULL;
+        syncWait.nowUS = 280000ULL;
         assert(shouldKickReplyTe(syncWait));
-        syncWait.lastSyncTxUS = 140000ULL;
+        syncWait.lastSyncTxUS = 200000ULL;
         assert(!shouldKickReplyTe(syncWait));
+        syncWait.lastSyncTxUS = 160000ULL;
+        assert(shouldKickReplyTe(syncWait));
+
+        // Urgent MI/UMI sync or unassociated STA uses faster cooldowns.
+        ReplyTeKickInput urgentWait = base;
+        urgentWait.urgentSync = true;
+        urgentWait.lastTeEndUS = 100000ULL;
+        urgentWait.lastSyncTxUS = 115000ULL;
+        urgentWait.nowUS = 115000ULL;
+        assert(!shouldKickReplyTe(urgentWait));
+        urgentWait.nowUS = 116000ULL;
+        assert(shouldKickReplyTe(urgentWait));
+
+        ReplyTeKickInput unassoc = base;
+        unassoc.staAssociated = false;
+        unassoc.lastTeEndUS = 100000ULL;
+        unassoc.nowUS = 148000ULL;
+        assert(shouldKickReplyTe(unassoc));
 
         // Queued AirDrop TX allows faster 16 ms STA cooldown and bypasses sync spacing.
         ReplyTeKickInput txWait = base;

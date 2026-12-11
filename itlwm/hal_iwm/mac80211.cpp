@@ -1607,6 +1607,8 @@ iwm_rx_bmiss(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     //            sizeof(*mbn), BUS_DMASYNC_POSTREAD);
     
     missed = le32toh(mbn->consec_missed_beacons_since_last_rx);
+    if (sc->sc_awdl.enabled && missed >= 3U)
+        iwm_awdl_note_sta_bmiss(sc, missed);
     if (missed > ic->ic_bmissthres && ic->ic_mgt_timer == 0) {
         if (ic->ic_if.if_flags & IFF_DEBUG)
             XYLog("%s: receiving no beacons from %s; checking if "
@@ -2269,12 +2271,14 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         if (running)
             n_ifs[id] = 1;
     }
+    int awdlBindingId = -1;
     if (running && sc->sc_awdl.enabled && sc->sc_awdl.binding_active &&
         sc->sc_awdl.listener_active && sc->sc_awdl.quota_wanted && !sc->sc_awdl.quota_failed) {
         const uint16_t awdlId = sc->sc_awdl.phy_id;
         if (awdlId < IWM_MAX_BINDINGS && colors[awdlId] < 0) {
             colors[awdlId] = sc->sc_phyctxt[awdlId].color;
             n_ifs[awdlId] = 1;
+            awdlBindingId = awdlId;
         }
     }
     
@@ -2296,6 +2300,10 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         quota_rem = IWM_MAX_QUOTA % num_active_macs;
     }
     
+    const bool useAwdlSplit = (awdlBindingId >= 0 && num_active_macs == 2);
+    const ItlIwmAC8260::AwdlQuotaSplit awdlSplit = ItlIwmAC8260::computeAwdlQuota(
+        useAwdlSplit, sc->sc_awdl.quota_high, sc->sc_awdl.quota_nodur);
+
     for (idx = 0, i = 0; i < IWM_MAX_BINDINGS; i++) {
         if (colors[i] < 0)
             continue;
@@ -2306,6 +2314,10 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         if (n_ifs[i] <= 0) {
             cmd.quotas[idx].quota = htole32(0);
             cmd.quotas[idx].max_duration = htole32(0);
+        } else if (useAwdlSplit) {
+            const bool isAwdl = (i == awdlBindingId);
+            cmd.quotas[idx].quota = htole32(isAwdl ? awdlSplit.awdlQuota : awdlSplit.staQuota);
+            cmd.quotas[idx].max_duration = htole32(isAwdl ? awdlSplit.awdlMaxDurationTU : 0U);
         } else {
             cmd.quotas[idx].quota = htole32(quota * n_ifs[i]);
             cmd.quotas[idx].max_duration = htole32(0);
@@ -2314,24 +2326,33 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
     }
     
     /* Give the remainder of the session to the first binding */
-    cmd.quotas[0].quota = htole32(le32toh(cmd.quotas[0].quota) + quota_rem);
+    if (!useAwdlSplit)
+        cmd.quotas[0].quota = htole32(le32toh(cmd.quotas[0].quota) + quota_rem);
     
-    if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_QUOTA_LOW_LATENCY)) {
-        struct iwm_time_quota_cmd cmd_v2;
-        
-        memset(&cmd_v2, 0, sizeof(cmd_v2));
-        for (i = 0; i < IWM_MAX_BINDINGS; i++) {
-            cmd_v2.quotas[i].id_and_color =
-            cmd.quotas[i].id_and_color;
-            cmd_v2.quotas[i].quota = cmd.quotas[i].quota;
-            cmd_v2.quotas[i].max_duration =
-            cmd.quotas[i].max_duration;
+    auto sendQuotaCmd = [&]() -> int {
+        if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_QUOTA_LOW_LATENCY)) {
+            struct iwm_time_quota_cmd cmd_v2;
+            memset(&cmd_v2, 0, sizeof(cmd_v2));
+            for (int k = 0; k < IWM_MAX_BINDINGS; k++) {
+                cmd_v2.quotas[k].id_and_color = cmd.quotas[k].id_and_color;
+                cmd_v2.quotas[k].quota = cmd.quotas[k].quota;
+                cmd_v2.quotas[k].max_duration = cmd.quotas[k].max_duration;
+            }
+            return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0, sizeof(cmd_v2), &cmd_v2);
         }
-        return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0,
-                                sizeof(cmd_v2), &cmd_v2);
+        return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0, sizeof(cmd), &cmd);
+    };
+
+    const int gen = sc->sc_generation;
+    int err = sendQuotaCmd();
+    if (err && useAwdlSplit && awdlSplit.awdlMaxDurationTU > 0 &&
+        gen == sc->sc_generation && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        sc->sc_awdl.quota_nodur = true;
+        for (i = 0; i < IWM_MAX_BINDINGS; i++)
+            cmd.quotas[i].max_duration = htole32(0);
+        err = sendQuotaCmd();
     }
-    
-    return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0, sizeof(cmd), &cmd);
+    return err;
 }
 
 int ItlIwm::
@@ -2344,6 +2365,8 @@ iwm_auth(struct iwm_softc *sc)
     int generation = sc->sc_generation, err;
     
     splassert(IPL_NET);
+    if (sc->sc_awdl.te_active)
+        iwm_awdl_stop_listen_te(sc);
     
     in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20_NOHT;
     in->in_ni.ni_flags &= ~(IEEE80211_NODE_HT |
@@ -2638,6 +2661,8 @@ iwm_run(struct iwm_softc *sc)
     iwm_led_enable(sc);
     
     iwm_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+    if (sc->sc_awdl.enabled)
+        iwm_awdl_pause_for_sta(sc, 2000000ULL);
     
     return 0;
 }
@@ -2696,6 +2721,7 @@ iwm_run_stop(struct iwm_softc *sc)
     if (!isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
         sc->sc_awdl.quota_wanted = false;
         sc->sc_awdl.quota_active = false;
+        sc->sc_awdl.quota_high = false;
         err = iwm_update_quotas(sc, in, 0);
         if (err) {
             XYLog("%s: could not update quotas (error %d)\n",
